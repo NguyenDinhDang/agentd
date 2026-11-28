@@ -90,6 +90,8 @@ async def get_task_logs(
     request: Request,
     after_id: int = Query(default=0, ge=0),
     limit: int = Query(default=500, ge=1, le=2000),
+    run_id: str | None = Query(default=None),
+    event_type: str | None = Query(default=None),
 ) -> TaskLogsResponse:
     runtime = _get_runtime(request)
     async with runtime.db.session() as session:
@@ -104,12 +106,35 @@ async def get_task_logs(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Task '{task_id}' not found.",
             )
-        events = await repo.list_events(task_id=task.id, after_id=after_id, limit=limit)
+        events = await repo.list_events(
+            task_id=task.id,
+            after_id=after_id,
+            limit=limit,
+            run_id_prefix=run_id,
+            event_type=event_type,
+        )
 
     return TaskLogsResponse(
         task=TaskResponse.model_validate(task),
         events=[EventResponse.model_validate(e) for e in events],
     )
+
+
+@router.get("/runs/{run_id}/events", response_model=list[EventResponse])
+async def get_run_events(
+    run_id: str,
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=2000),
+) -> list[EventResponse]:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        events = await AgentdRepository(session).list_events_by_run(
+            run_id=run_id,
+            after_id=after_id,
+            limit=limit,
+        )
+    return [EventResponse.model_validate(e) for e in events]
 
 
 def _build_agent_tree(agents: list[AgentModel]) -> tuple[list[AgentTreeNode], int]:

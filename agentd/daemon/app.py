@@ -13,6 +13,7 @@ from agentd.config import RolesRegistry, Settings, get_settings, load_roles_regi
 from agentd.core.llm_client import LLMClient, build_llm_client
 from agentd.core.task_queue import TaskWorker
 from agentd.daemon.routes import router
+from agentd.db.repository import AgentdRepository
 from agentd.db.session import DatabaseManager
 
 
@@ -45,6 +46,10 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await db.init_models()
+        async with db.session() as session:
+            recovered = await AgentdRepository(session).recover_interrupted_tasks()
+            if recovered:
+                worker.notify()
         if start_worker:
             worker.start()
         try:

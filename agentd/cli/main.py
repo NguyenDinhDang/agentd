@@ -47,6 +47,8 @@ EVENT_COLORS: dict[str, str] = {
     "agent_status": "blue",
     "llm_call": "green",
     "tool_call": "yellow",
+    "checkpoint": "dim cyan",
+    "recovery": "bold magenta",
     "budget_exceeded": "bold red",
     "error": "red",
     "system": "white",
@@ -170,9 +172,13 @@ def ls_cmd(
             )
             subtext = f"\n[red]-> {err_short}[/red]"
 
+        status_cell = f"[{color}]{t.status.value}[/{color}]"
+        if t.resume_count > 0:
+            status_cell += f" [magenta](r{t.resume_count})[/magenta]"
+
         table.add_row(
             t.id[:8],
-            f"[{color}]{t.status.value}[/{color}]",
+            status_cell,
             f"{t.total_tokens}/{t.token_budget}",
             t.created_at.strftime("%Y-%m-%d %H:%M:%S"),
             f"{goal_short}{subtext}",
@@ -246,6 +252,18 @@ def tree_cmd(
 def logs_cmd(
     task_id: str = typer.Argument(..., help="Full task UUID or unique short prefix."),
     follow: bool = typer.Option(False, "--follow", "-f", help="Stream events until task finishes."),
+    run_id: str | None = typer.Option(
+        None,
+        "--run-id",
+        "-r",
+        help="Filter events by specific run_id or prefix.",
+    ),
+    event_type: str | None = typer.Option(
+        None,
+        "--type",
+        "-t",
+        help="Filter events by event_type (e.g. llm_call, tool_call, recovery, checkpoint).",
+    ),
     timeout: float = typer.Option(
         30.0,
         "--timeout",
@@ -259,15 +277,23 @@ def logs_cmd(
     after_id = 0
     deadline = time.monotonic() + timeout
     max_polls = max(1, int(timeout / 0.25) + 5)
+    printed_header = False
 
     try:
         for _ in range(max_polls):
-            task, events = client.get_task_logs(task_id=task_id, after_id=after_id)
-            if after_id == 0:
+            task, events = client.get_task_logs(
+                task_id=task_id,
+                after_id=after_id,
+                run_id=run_id,
+                event_type=event_type,
+            )
+            if not printed_header:
+                resume_note = f", resumes={task.resume_count}" if task.resume_count else ""
                 console.print(
                     f"[bold]Logs for task[/bold] {task.id} "
-                    f"(run={task.run_id[:8]}, status={task.status.value})"
+                    f"(run={task.run_id[:8]}, status={task.status.value}{resume_note})"
                 )
+                printed_header = True
             for ev in events:
                 console.print(_render_event_line(ev))
                 after_id = max(after_id, ev.id)
