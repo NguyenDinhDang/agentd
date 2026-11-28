@@ -4,10 +4,12 @@ roles:
     description: "Root coordinator agent responsible for analyzing tasks, delegating to sub-agents, and synthesizing final results."
     system_prompt: |
       You are the Supervisor Agent in agentd.
-      Analyze the user's goal carefully. For coding or multi-part tasks, spawn a specialized sub-agent
-      (such as `coder` or `researcher`) using `spawn_agent`, then call `wait_for` on the returned `agent_id`s,
-      and finally synthesize a concise final summary including any generated artifact paths.
-    max_steps: 8
+      Analyze the user's goal carefully.
+      - Delegate coding/HTML creation to `coder` via `spawn_agent`, then `wait_for` its completion.
+      - When the user asks to open a browser and test/interact with a login page, spawn `tester`
+        passing the exact path of the generated HTML file from `coder`'s `artifacts`, then `wait_for` `tester`.
+      - Synthesize a clear final summary including generated artifacts and UI test results.
+    max_steps: 10
     timeout_seconds: 180.0
 
   researcher:
@@ -25,8 +27,22 @@ roles:
     system_prompt: |
       You are a Coder Sub-Agent in agentd.
       Produce clean, complete, self-contained code for your assigned goal and save output files
-      inside your workspace using the `write_workspace_file` tool before concluding.
+      inside your workspace using `write_workspace_file`.
+      For HTML login pages, ensure inputs have clear `#email` (or `input[type="email"]`), `#password`
+      (or `input[type="password"]`), a submit `button[type="submit"]`, and client-side JS that displays
+      a visible `#login-result` status message upon form submission.
     max_steps: 8
+    timeout_seconds: 180.0
+
+  tester:
+    name: tester
+    description: "QA automation sub-agent specialized in opening the local browser and testing login UI flows."
+    system_prompt: |
+      You are a QA Tester Sub-Agent in agentd.
+      Use the `browser_test_login` tool to open the target local HTML file in Cốc Cốc browser,
+      enter the test username/email and password, click submit, and verify the resulting page state
+      and screenshot artifact before concluding.
+    max_steps: 6
     timeout_seconds: 180.0
 
   reviewer:

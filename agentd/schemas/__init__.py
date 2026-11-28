@@ -1,4 +1,4 @@
-"""Pydantic schemas for API payloads, agent messages, tools, trees, and structured events."""
+"""Pydantic schemas for API payloads, agent messages, tools, approvals, trees, and events."""
 
 from agentd.schemas.agent import (
     AgentMessage,
@@ -6,6 +6,8 @@ from agentd.schemas.agent import (
     AgentResult,
     AgentStatus,
     AgentTreeNode,
+    BrowserTestLoginArgs,
+    RunShellArgs,
     SpawnAgentArgs,
     SpawnAgentOutput,
     TaskTreeResponse,
@@ -13,9 +15,10 @@ from agentd.schemas.agent import (
     ToolCallResult,
     WaitForArgs,
     WaitForOutput,
+    WriteWorkspaceFileArgs,
 )
 from agentd.schemas.event import EventCreate, EventResponse, EventType
-from agentd.schemas.task import TaskCreate, TaskResponse, TaskStatus
+from agentd.schemas.task import ApprovalResponse, ApprovalStatus, TaskCreate, TaskResponse, TaskStatus
 
 __all__ = [
     "AgentMessage",
@@ -23,9 +26,13 @@ __all__ = [
     "AgentResult",
     "AgentStatus",
     "AgentTreeNode",
+    "ApprovalResponse",
+    "ApprovalStatus",
+    "BrowserTestLoginArgs",
     "EventCreate",
     "EventResponse",
     "EventType",
+    "RunShellArgs",
     "SpawnAgentArgs",
     "SpawnAgentOutput",
     "TaskCreate",
@@ -36,4 +43,5 @@ __all__ = [
     "ToolCallResult",
     "WaitForArgs",
     "WaitForOutput",
+    "WriteWorkspaceFileArgs",
 ]
