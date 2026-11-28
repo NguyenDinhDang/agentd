@@ -53,7 +53,9 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await db.init_models()
         async with db.session() as session:
-            recovered = await AgentdRepository(session).recover_interrupted_tasks()
+            recovered = await AgentdRepository(session).recover_interrupted_tasks(
+                max_resumes=cfg.max_task_resumes,
+            )
             if recovered:
                 worker.notify()
         if start_worker:

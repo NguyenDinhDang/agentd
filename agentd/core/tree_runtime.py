@@ -766,13 +766,12 @@ class TaskTreeCoordinator:
         await self.sandbox_runner.kill_all_for_task(self.task.id)
         await self.browser_tester.abort_task_browsers(self.task.id)
         current = asyncio.current_task()
-        pending = [
-            t for t in self._agent_tasks.values() if t is not current and not t.done()
-        ]
-        for t in pending:
-            t.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        children = [t for t in self._agent_tasks.values() if t is not current]
+        for t in children:
+            if not t.done():
+                t.cancel()
+        if children:
+            await asyncio.gather(*children, return_exceptions=True)
 
         if not preserve_for_resume:
             async with self.db.session() as session:

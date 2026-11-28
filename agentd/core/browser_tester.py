@@ -111,12 +111,14 @@ class CocCocBrowserTester:
         self,
         coccoc_path: str | None = None,
         headless: bool = False,
-        slow_mo_ms: int = 600,
-        hold_open_seconds: float = 2.5,
+        slow_mo_ms: int = 400,
+        typing_delay_ms: int = 90,
+        hold_open_seconds: float = 5.0,
     ) -> None:
         self.coccoc_path = coccoc_path
         self.headless = headless
         self.slow_mo_ms = slow_mo_ms
+        self.typing_delay_ms = typing_delay_ms
         self.hold_open_seconds = hold_open_seconds
         self._active_browsers: dict[str, list[Any]] = {}
 
@@ -141,15 +143,26 @@ class CocCocBrowserTester:
         caller_workspace.mkdir(parents=True, exist_ok=True)
         screenshot_file = (caller_workspace / "coccoc_login_test.png").resolve()
 
+        launch_args = ["--new-window", "--start-maximized"] if not self.headless else []
+        if os.name == "nt" and not self.headless:
+            try:
+                import ctypes
+
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)
+            except Exception:
+                pass
+
         async with async_playwright() as pw:
             browser = await pw.chromium.launch(
                 executable_path=str(coccoc_exe),
                 headless=self.headless,
                 slow_mo=self.slow_mo_ms,
+                args=launch_args,
             )
             self._active_browsers.setdefault(task_id, []).append(browser)
             try:
-                context = await browser.new_context(viewport={"width": 1100, "height": 760})
+                vp = None if not self.headless else {"width": 1100, "height": 760}
+                context = await browser.new_context(viewport=vp, no_viewport=not self.headless)
 
                 # Strict offline guard: block any non-file:// / non-data: network request!
                 async def _offline_route(route: Any) -> None:
@@ -162,18 +175,28 @@ class CocCocBrowserTester:
                 await context.route("**/*", _offline_route)
                 page = await context.new_page()
                 await page.goto(file_uri, wait_until="domcontentloaded")
+                if not self.headless:
+                    await page.bring_to_front()
 
                 email_locator = page.locator(
                     'input[type="email"], input[name="email"], input[name="username"], #email, #username, input[type="text"]'
                 ).first
                 await email_locator.click()
-                await email_locator.fill(email)
+                await email_locator.fill("")
+                if self.typing_delay_ms > 0 and not self.headless:
+                    await email_locator.press_sequentially(email, delay=self.typing_delay_ms)
+                else:
+                    await email_locator.fill(email)
 
                 pwd_locator = page.locator(
                     'input[type="password"], input[name="password"], #password'
                 ).first
                 await pwd_locator.click()
-                await pwd_locator.fill(password)
+                await pwd_locator.fill("")
+                if self.typing_delay_ms > 0 and not self.headless:
+                    await pwd_locator.press_sequentially(password, delay=self.typing_delay_ms)
+                else:
+                    await pwd_locator.fill(password)
 
                 btn_locator = page.locator(
                     'button[type="submit"], input[type="submit"], button'

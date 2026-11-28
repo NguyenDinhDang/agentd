@@ -100,8 +100,8 @@ class AgentdRepository:
         await self.session.refresh(task)
         return task
 
-    async def recover_interrupted_tasks(self) -> list[TaskModel]:
-        """Finds tasks left in `running` state after an unclean daemon stop and re-queues them."""
+    async def recover_interrupted_tasks(self, max_resumes: int = 3) -> list[TaskModel]:
+        """Finds tasks left in `running` state after an unclean daemon stop and re-queues or aborts them."""
         stmt = (
             select(TaskModel)
             .where(TaskModel.status == TaskStatus.RUNNING.value)
@@ -112,7 +112,31 @@ class AgentdRepository:
             return []
 
         now = utc_now()
+        requeued: list[TaskModel] = []
         for task in interrupted:
+            if task.resume_count >= max_resumes:
+                reason = (
+                    f"Task aborted: exceeded max_task_resumes={max_resumes} "
+                    "across daemon restarts (crash-loop protection)."
+                )
+                task.status = TaskStatus.FAILED.value
+                task.error_message = reason
+                task.completed_at = now
+                task.updated_at = now
+                await self.cancel_active_agents_for_task(task.id, reason=reason)
+                await self.record_event(
+                    task_id=task.id,
+                    run_id=task.run_id,
+                    event_type=EventType.ERROR,
+                    payload={
+                        "action": "crash_loop_aborted",
+                        "resume_count": task.resume_count,
+                        "max_resumes": max_resumes,
+                        "error": reason,
+                    },
+                )
+                continue
+
             previous_run_id = task.run_id
             new_run_id = str(uuid.uuid4())
             task.run_id = new_run_id
@@ -132,10 +156,11 @@ class AgentdRepository:
                     "token_budget": task.token_budget,
                 },
             )
+            requeued.append(task)
         await self.session.commit()
-        for task in interrupted:
+        for task in requeued:
             await self.session.refresh(task)
-        return interrupted
+        return requeued
 
     async def complete_task(self, task_id: str, summary: str, total_tokens: int) -> TaskModel:
         task = await self.session.get(TaskModel, task_id)
