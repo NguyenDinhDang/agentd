@@ -1,14 +1,14 @@
-"""6 dashboard region renderers and two-step confirmation modal for `agents watch`."""
+"""6 dashboard region renderers built with `textual.content.Content` (immune to MarkupError)."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
 
-from rich.markup import escape
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
@@ -34,38 +34,51 @@ def _progress_bar(current: int, total: int, width: int = 10, ascii_only: bool = 
     return "[" + ("█" * filled) + ("░" * (width - filled)) + "]"
 
 
-def render_stage_header(state: WatchState, ascii_only: bool = False, narrow: bool = False) -> str:
+def render_stage_header(
+    state: WatchState,
+    ascii_only: bool = False,
+    narrow: bool = False,
+) -> Content | str:
     active_stage = state.compute_stage()
     task_id_short = state.task.id[:8] if state.task else "--------"
     task_status = state.task.status.value.upper() if state.task else "INIT"
+    sep = " > " if not narrow else ">"
 
-    parts: list[str] = []
-    for st in STAGE_ORDER:
+    if ascii_only:
+        parts = [
+            f"[{(st.value[:4] if narrow else st.value).upper()}*]"
+            if st == active_stage
+            else (st.value[:4] if narrow else st.value)
+            for st in STAGE_ORDER
+        ]
+        return f"TASK {task_id_short} ({task_status}) | {sep.join(parts)}"
+
+    pieces: list[str | tuple[str, str]] = [
+        (f"Task {task_id_short}", "bold"),
+        f" [{task_status}]  |  ",
+    ]
+    for idx, st in enumerate(STAGE_ORDER):
+        if idx > 0:
+            pieces.append((sep, "dim"))
         label = st.value[:4] if narrow else st.value
         if st == active_stage:
-            if ascii_only:
-                parts.append(f"[{label.upper()}*]")
-            else:
-                parts.append(f"[bold black on cyan] {label.upper()} [/bold black on cyan]")
+            pieces.append((f" {label.upper()} ", "bold black on cyan"))
         else:
-            if ascii_only:
-                parts.append(label)
-            else:
-                parts.append(f"[dim]{label}[/dim]")
-
-    sep = " > " if not narrow else ">"
-    bar = sep.join(parts)
-    if ascii_only:
-        return f"TASK {task_id_short} ({task_status}) | {bar}"
-    return f"[bold]Task {escape(task_id_short)}[/bold] \\[{escape(task_status)}]  |  {bar}"
+            pieces.append((label, "dim"))
+    return Content.assemble(*pieces)
 
 
-def render_agent_tree(state: WatchState, ascii_only: bool = False, narrow: bool = False) -> str:
+def render_agent_tree(
+    state: WatchState,
+    ascii_only: bool = False,
+    narrow: bool = False,
+) -> Content | str:
     if not state.roots:
-        return "Waiting for agents..." if ascii_only else "[dim]Waiting for agents...[/dim]"
+        return "Waiting for agents..." if ascii_only else Content.styled("Waiting for agents...", "dim")
 
-    lines: list[str] = []
     bar_width = 6 if narrow else 10
+    ascii_lines: list[str] = []
+    rich_lines: list[Content] = []
 
     def _visit(node: AgentTreeNode, prefix: str, is_last: bool, is_root: bool) -> None:
         if is_root:
@@ -87,12 +100,11 @@ def render_agent_tree(state: WatchState, ascii_only: bool = False, narrow: bool 
         tok_str = f"{node.tokens_used:,}"
 
         if ascii_only:
-            card_line = (
+            ascii_lines.append(
                 f"{prefix}{connector}[{node.role}] ({model_short}) "
                 f"{node.status.value.upper()} | {tok_str} tok | "
                 f"{pbar} {node.steps_taken}/{node.max_steps}"
             )
-            lines.append(card_line)
         else:
             color = state.agent_color(node.id)
             st_style = {
@@ -102,13 +114,17 @@ def render_agent_tree(state: WatchState, ascii_only: bool = False, narrow: bool 
                 AgentStatus.CANCELLED: "dim",
                 AgentStatus.INITIALIZING: "cyan",
             }.get(node.status, "white")
-            card_line = (
-                f"{prefix}{connector}[bold {color}]\\[{escape(node.role)}][/bold {color}] "
-                f"[dim]({escape(model_short)})[/dim] "
-                f"[{st_style}]{escape(node.status.value.upper())}[/{st_style}] "
-                f"| {tok_str} tok | {escape(pbar)} {node.steps_taken}/{node.max_steps}"
+            rich_lines.append(
+                Content.assemble(
+                    f"{prefix}{connector}",
+                    (f"[{node.role}]", f"bold {color}"),
+                    " ",
+                    (f"({model_short})", "dim"),
+                    " ",
+                    (node.status.value.upper(), st_style),
+                    f" | {tok_str} tok | {pbar} {node.steps_taken}/{node.max_steps}",
+                )
             )
-            lines.append(card_line)
 
         for idx, child in enumerate(node.children):
             _visit(child, child_prefix, idx == len(node.children) - 1, False)
@@ -116,58 +132,96 @@ def render_agent_tree(state: WatchState, ascii_only: bool = False, narrow: bool 
     for r_idx, root in enumerate(state.roots):
         _visit(root, "", r_idx == len(state.roots) - 1, True)
 
-    return "\n".join(lines)
+    if ascii_only:
+        return "\n".join(ascii_lines)
+    return Content("\n").join(rich_lines)
 
 
-def render_log_tail(state: WatchState, ascii_only: bool = False, narrow: bool = False) -> str:
+def render_log_tail(
+    state: WatchState,
+    ascii_only: bool = False,
+    narrow: bool = False,
+) -> Content | str:
     filt = state.selected_agent_filter
     filter_label = f"agent={filt[:8]}" if filt else "ALL"
     events = state.filtered_events()[-120:]
+    max_detail = 42 if narrow else 95
 
-    header = (
-        f"--- LOG TAIL (Filter: {filter_label}) ---"
-        if ascii_only
-        else f"[bold]Log Tail[/bold] [dim](Filter: {escape(filter_label)} | press 'f' to cycle)[/dim]"
+    if ascii_only:
+        header_str = f"--- LOG TAIL (Filter: {filter_label}) ---"
+        if not events:
+            return f"{header_str}\nNo events matching filter."
+        rows_str = [header_str]
+        for ev in events:
+            ts = ev.created_at.strftime("%H:%M:%S")
+            ag_node = state.agents_by_id.get(ev.agent_id or "")
+            ag_tag = (
+                f"{ag_node.role[:4]}:{ev.agent_id[:4]}"
+                if (ag_node and ev.agent_id)
+                else (ev.agent_id[:6] if ev.agent_id else "sys")
+            )
+            raw_detail = json.dumps(ev.payload, ensure_ascii=False)
+            if len(raw_detail) > max_detail:
+                raw_detail = raw_detail[: max_detail - 3] + "..."
+            rows_str.append(f"{ts} [{ag_tag:<9}] {ev.event_type.value:<16} {raw_detail}")
+        return "\n".join(rows_str)
+
+    header_content = Content.assemble(
+        ("Log Tail", "bold"),
+        " ",
+        (f"(Filter: {filter_label} | press 'f' to cycle)", "dim"),
     )
     if not events:
-        empty = "No events matching filter." if ascii_only else "[dim]No events matching filter.[/dim]"
-        return f"{header}\n{empty}"
+        return Content("\n").join([header_content, Content.styled("No events matching filter.", "dim")])
 
-    max_detail = 42 if narrow else 95
-    rows: list[str] = [header]
+    rich_rows: list[Content] = [header_content]
     for ev in events:
         ts = ev.created_at.strftime("%H:%M:%S")
         ag_node = state.agents_by_id.get(ev.agent_id or "")
-        ag_tag = f"{ag_node.role[:4]}:{ev.agent_id[:4]}" if (ag_node and ev.agent_id) else (ev.agent_id[:6] if ev.agent_id else "sys")
+        ag_tag = (
+            f"{ag_node.role[:4]}:{ev.agent_id[:4]}"
+            if (ag_node and ev.agent_id)
+            else (ev.agent_id[:6] if ev.agent_id else "sys")
+        )
         raw_detail = json.dumps(ev.payload, ensure_ascii=False)
         if len(raw_detail) > max_detail:
             raw_detail = raw_detail[: max_detail - 3] + "..."
-
-        if ascii_only:
-            rows.append(f"{ts} [{ag_tag:<9}] {ev.event_type.value:<16} {raw_detail}")
-        else:
-            col = state.agent_color(ev.agent_id)
-            rows.append(
-                f"[dim]{ts}[/dim] [{col}]\\[{escape(ag_tag):<9}][/{col}] "
-                f"[bold]{escape(ev.event_type.value):<16}[/bold] {escape(raw_detail)}"
+        col = state.agent_color(ev.agent_id)
+        rich_rows.append(
+            Content.assemble(
+                (ts, "dim"),
+                " ",
+                (f"[{ag_tag:<9}]", col),
+                " ",
+                (f"{ev.event_type.value:<16}", "bold"),
+                " ",
+                raw_detail,
             )
-    return "\n".join(rows)
+        )
+    return Content("\n").join(rich_rows)
 
 
-def render_swimlanes(state: WatchState, ascii_only: bool = False, lane_width: int = 28) -> str:
-    title = (
-        "--- TIMELINE SWIMLANES ---"
-        if ascii_only
-        else "[bold]Timeline Swimlanes[/bold]"
-    )
+def render_swimlanes(
+    state: WatchState,
+    ascii_only: bool = False,
+    lane_width: int = 28,
+) -> Content | str:
     if not state.agent_order:
-        return f"{title}\n" + ("No agent activity yet." if ascii_only else "[dim]No agent activity yet.[/dim]")
+        if ascii_only:
+            return "--- TIMELINE SWIMLANES ---\nNo agent activity yet."
+        return Content("\n").join(
+            [Content.styled("Timeline Swimlanes", "bold"), Content.styled("No agent activity yet.", "dim")]
+        )
 
     t0, t1 = state.timeline_bounds()
     span = max(0.001, (t1 - t0).total_seconds())
     now = datetime.now(timezone.utc)
 
-    lines: list[str] = [f"{title} (0.0s -> +{span:.1f}s)"]
+    ascii_lines = [f"--- TIMELINE SWIMLANES --- (0.0s -> +{span:.1f}s)"]
+    rich_lines: list[Content] = [
+        Content.assemble(("Timeline Swimlanes", "bold"), f" (0.0s -> +{span:.1f}s)")
+    ]
+
     for aid in state.agent_order[:25]:
         node = state.agents_by_id.get(aid)
         if node is None:
@@ -187,35 +241,63 @@ def render_swimlanes(state: WatchState, ascii_only: bool = False, lane_width: in
         label = f"{node.role[:8]:<8} {node.id[:4]}"
 
         if ascii_only:
-            lines.append(f"{label} |{track}|")
+            ascii_lines.append(f"{label} |{track}|")
         else:
             col = state.agent_color(aid)
-            lines.append(f"[{col}]{escape(label)}[/{col}] │[{col}]{escape(track)}[/{col}]│")
+            rich_lines.append(
+                Content.assemble(
+                    (label, col),
+                    " │",
+                    (track, col),
+                    "│",
+                )
+            )
 
     if len(state.agent_order) > 25:
-        extra = len(state.agent_order) - 25
-        lines.append(f"... +{extra} more agents")
-    return "\n".join(lines)
+        extra = f"... +{len(state.agent_order) - 25} more agents"
+        ascii_lines.append(extra)
+        rich_lines.append(Content.styled(extra, "dim"))
+
+    if ascii_only:
+        return "\n".join(ascii_lines)
+    return Content("\n").join(rich_lines)
 
 
-def render_reviewer_panel(state: WatchState, ascii_only: bool = False) -> str:
+def render_reviewer_panel(state: WatchState, ascii_only: bool = False) -> Content | str:
     stats = state.compute_reviewer_stats()
-    title = "--- REVIEWER PANEL ---" if ascii_only else "[bold]Reviewer Panel[/bold]"
-    lines: list[str] = [
-        title,
-        f"Calls: {stats.invocations}  |  Tokens: {stats.total_tokens:,}",
+    if ascii_only:
+        lines = [
+            "--- REVIEWER PANEL ---",
+            f"Calls: {stats.invocations}  |  Tokens: {stats.total_tokens:,}",
+        ]
+        if not stats.conclusions:
+            lines.append("No reviewer verdicts recorded.")
+        else:
+            lines.append("Recent Conclusions:")
+            for item in stats.conclusions:
+                short = item if len(item) <= 110 else item[:107] + "..."
+                lines.append(f"- {short}")
+        return "\n".join(lines)
+
+    rich_lines: list[Content] = [
+        Content.styled("Reviewer Panel", "bold"),
+        Content(f"Calls: {stats.invocations}  |  Tokens: {stats.total_tokens:,}"),
     ]
     if not stats.conclusions:
-        lines.append("No reviewer verdicts recorded." if ascii_only else "[dim]No reviewer verdicts recorded.[/dim]")
+        rich_lines.append(Content.styled("No reviewer verdicts recorded.", "dim"))
     else:
-        lines.append("Recent Conclusions:")
+        rich_lines.append(Content.styled("Recent Conclusions:", "bold"))
         for item in stats.conclusions:
             short = item if len(item) <= 110 else item[:107] + "..."
-            lines.append(f"- {short}" if ascii_only else f"• {escape(short)}")
-    return "\n".join(lines)
+            rich_lines.append(Content(f"• {short}"))
+    return Content("\n").join(rich_lines)
 
 
-def render_watch_footer(state: WatchState, ascii_only: bool = False, narrow: bool = False) -> str:
+def render_watch_footer(
+    state: WatchState,
+    ascii_only: bool = False,
+    narrow: bool = False,
+) -> Content | str:
     used_tok = state.task.total_tokens if state.task else 0
     budget_tok = state.task.token_budget if state.task else 0
     pct = int((used_tok / budget_tok) * 100) if budget_tok > 0 else 0
@@ -224,18 +306,25 @@ def render_watch_footer(state: WatchState, ascii_only: bool = False, narrow: boo
     conn = state.connection_state
 
     if narrow:
-        plain = (
-            f"Tok:{used_tok}/{budget_tok}({pct}%) | "
-            f"Agt:{active_cnt}/{state.max_total_agents} | "
-            f"{conn} | [a]Appr [k]Kill [f]Flt [q]Quit"
-        )
         if ascii_only:
-            return plain
+            return (
+                f"Tok:{used_tok}/{budget_tok}({pct}%) | "
+                f"Agt:{active_cnt}/{state.max_total_agents} | "
+                f"{conn} | [a]Appr [k]Kill [f]Flt [q]Quit"
+            )
         conn_col = {"ONLINE": "green", "RECONNECTING": "yellow", "OFFLINE": "red"}.get(conn, "cyan")
-        return (
-            f"Tok:{used_tok:,}/{budget_tok:,}({pct}%) | "
-            f"Agt:{active_cnt}/{state.max_total_agents} | "
-            f"[{conn_col}]{conn}[/{conn_col}] | [bold]\\[a][/bold]Appr [bold]\\[k][/bold]Kill [bold]\\[f][/bold]Flt [bold]\\[q][/bold]Quit"
+        return Content.assemble(
+            f"Tok:{used_tok:,}/{budget_tok:,}({pct}%) | Agt:{active_cnt}/{state.max_total_agents} | ",
+            (conn, conn_col),
+            " | ",
+            ("[a]", "bold"),
+            "Appr ",
+            ("[k]", "bold"),
+            "Kill ",
+            ("[f]", "bold"),
+            "Flt ",
+            ("[q]", "bold"),
+            "Quit",
         )
 
     if ascii_only:
@@ -248,12 +337,23 @@ def render_watch_footer(state: WatchState, ascii_only: bool = False, narrow: boo
     conn_col = {"ONLINE": "bold green", "RECONNECTING": "bold yellow", "OFFLINE": "bold red"}.get(
         conn, "cyan"
     )
-    return (
-        f"[bold]Budget:[/bold] {used_tok:,}/{budget_tok:,} ({pct}%)  |  "
-        f"[bold]Agents:[/bold] {active_cnt}/{state.max_total_agents} active (total={total_cnt})  |  "
-        f"[bold]Daemon:[/bold] [{conn_col}]{conn}[/{conn_col}]  |  "
-        f"[bold cyan]\\[a][/bold cyan] Approve  [bold red]\\[k][/bold red] Kill  "
-        f"[bold]\\[f][/bold] Filter  [bold]\\[q][/bold] Quit"
+    return Content.assemble(
+        ("Budget:", "bold"),
+        f" {used_tok:,}/{budget_tok:,} ({pct}%)  |  ",
+        ("Agents:", "bold"),
+        f" {active_cnt}/{state.max_total_agents} active (total={total_cnt})  |  ",
+        ("Daemon:", "bold"),
+        " ",
+        (conn, conn_col),
+        "  |  ",
+        ("[a]", "bold cyan"),
+        " Approve  ",
+        ("[k]", "bold red"),
+        " Kill  ",
+        ("[f]", "bold"),
+        " Filter  ",
+        ("[q]", "bold"),
+        " Quit",
     )
 
 
@@ -301,7 +401,7 @@ class ConfirmActionModal(ModalScreen[bool]):
             "Press [Y] to execute via daemon API, or [N]/[Esc] to cancel."
         )
         with Vertical(id="confirm-dialog"):
-            yield Static(msg, id="confirm-prompt", markup=not self.ascii_only)
+            yield Static(Content(msg), id="confirm-prompt", markup=False)
             with Horizontal(id="confirm-buttons"):
                 yield Button("Confirm (Y)", id="btn-confirm-yes", variant="warning")
                 yield Button("Cancel (N)", id="btn-confirm-no", variant="default")

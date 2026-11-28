@@ -231,6 +231,7 @@ class FakeEventGenerator:
                         "Leaked inline keys: sk-live-99887766554433221100, "
                         "AIzaSyD9876543210abcdefghijklmnopqr, "
                         "ghp_abcdefghijklmnopqrstuvwxyz123456, "
+                        "CSS selector button[type='submit'] [/dim] [bold] C:\\Program Files\\CocCoc\\, "
                         "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.SflKxwRJSMeKKF2QT4"
                     ),
                 },

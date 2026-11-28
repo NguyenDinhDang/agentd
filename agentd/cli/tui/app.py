@@ -139,19 +139,18 @@ class AgentWatchApp(App[None]):
         self._confirm_open = False
 
     def compose(self) -> ComposeResult:
-        use_markup = not self.ascii_only
-        yield Static("", id="stage-header", markup=use_markup)
+        yield Static("", id="stage-header", markup=False)
         with Horizontal(id="top-row"):
             with VerticalScroll(id="agent-tree-scroll"):
-                yield Static("", id="agent-tree-body", markup=use_markup)
+                yield Static("", id="agent-tree-body", markup=False)
             with VerticalScroll(id="log-tail-scroll"):
-                yield Static("", id="log-tail-body", markup=use_markup)
+                yield Static("", id="log-tail-body", markup=False)
         with Horizontal(id="bottom-row"):
             with VerticalScroll(id="swimlane-scroll"):
-                yield Static("", id="swimlane-body", markup=use_markup)
+                yield Static("", id="swimlane-body", markup=False)
             with VerticalScroll(id="reviewer-scroll"):
-                yield Static("", id="reviewer-body", markup=use_markup)
-        yield Static("", id="watch-footer", markup=use_markup)
+                yield Static("", id="reviewer-body", markup=False)
+        yield Static("", id="watch-footer", markup=False)
 
     async def on_mount(self) -> None:
         if self.ascii_only:

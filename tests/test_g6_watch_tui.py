@@ -151,7 +151,7 @@ async def test_tui_masks_api_keys_and_tokens_across_all_panels() -> None:
     raw_gh = "ghp_abcdefghijklmnopqrstuvwxyz123456"
     raw_pwd = "SuperSecretPassword2026!"
 
-    gen = FakeEventGenerator(goal=f"Deploy with api_key={raw_openai}")
+    gen = FakeEventGenerator(goal=f"Deploy with api_key={raw_openai} and selector input[type='password'] [/dim] C:\\path\\")
     snap = gen.make_initial_snapshot()
     client = ControllableFakeStreamClient(snap)
     app = AgentWatchApp(stream_client=client, ascii_only=False)
