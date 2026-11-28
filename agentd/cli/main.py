@@ -8,12 +8,15 @@ from typing import Callable
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.tree import Tree
 
 from agentd.cli.client import DaemonClientError, DaemonHTTPClient
 from agentd.cli.daemon_ctl import start_daemon_process, stop_daemon_process
 from agentd.config import get_settings
+from agentd.schemas.agent import AgentTreeNode
 from agentd.schemas.event import EventResponse
 from agentd.schemas.task import TaskStatus
 
@@ -176,6 +179,67 @@ def ls_cmd(
         )
 
     console.print(table)
+
+
+AGENT_STATUS_COLORS: dict[str, str] = {
+    "initializing": "cyan",
+    "active": "yellow",
+    "completed": "green",
+    "failed": "red",
+    "cancelled": "dim",
+}
+
+
+def _populate_rich_tree(branch: Tree, node: AgentTreeNode) -> None:
+    st_color = AGENT_STATUS_COLORS.get(node.status.value, "white")
+    header = (
+        f"[bold]\\[{escape(node.role)}][/bold] {escape(node.id[:8])} "
+        f"[{st_color}]{escape(node.status.value)}[/{st_color}] "
+        f"[dim](depth={node.depth}, steps={node.steps_taken}, tokens={node.tokens_used})[/dim]"
+    )
+    details: list[str] = [header]
+    if node.goal:
+        goal_short = node.goal if len(node.goal) <= 90 else node.goal[:87] + "..."
+        details.append(f"[dim]goal:[/dim] {escape(goal_short)}")
+    if node.summary:
+        sum_short = node.summary if len(node.summary) <= 100 else node.summary[:97] + "..."
+        details.append(f"[dim]summary:[/dim] {escape(sum_short)}")
+    if node.artifacts:
+        details.append(f"[dim]artifacts:[/dim] {len(node.artifacts)} file(s)")
+
+    child_branch = branch.add("\n".join(details))
+    for child in node.children:
+        _populate_rich_tree(child_branch, child)
+
+
+@app.command("tree")
+def tree_cmd(
+    task_id: str = typer.Argument(..., help="Full task UUID or unique short prefix."),
+) -> None:
+    """Display the hierarchical agent execution tree for a task."""
+    client = _client_factory()
+    try:
+        tree_resp = client.get_task_tree(task_id=task_id)
+    except DaemonClientError as exc:
+        console.print(f"[red][ERROR][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    t = tree_resp.task
+    t_color = STATUS_COLORS.get(t.status.value, "white")
+    root_label = (
+        f"[bold]Task {t.id[:8]}[/bold] [{t_color}]{t.status.value}[/{t_color}] "
+        f"| tokens={t.total_tokens}/{t.token_budget} "
+        f"| agents={tree_resp.total_agents} "
+        f"| max_depth={tree_resp.max_depth_reached}"
+    )
+    rich_tree = Tree(root_label)
+    if not tree_resp.roots:
+        rich_tree.add("[dim]No agents spawned yet.[/dim]")
+    else:
+        for root_node in tree_resp.roots:
+            _populate_rich_tree(rich_tree, root_node)
+
+    console.print(rich_tree)
 
 
 @app.command("logs")
