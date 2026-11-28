@@ -40,6 +40,13 @@ class DatabaseManager:
     async def init_models(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+            if self.db_url.startswith("sqlite"):
+                result = await conn.exec_driver_sql("PRAGMA table_info(agents);")
+                cols = {row[1] for row in result.fetchall()}
+                if "goal" not in cols:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE agents ADD COLUMN goal TEXT NOT NULL DEFAULT '';"
+                    )
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:

@@ -51,6 +51,7 @@ class AgentModel(Base):
     )
     run_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     role: Mapped[str] = mapped_column(String(64), nullable=False)
+    goal: Mapped[str] = mapped_column(Text, default="", nullable=False)
     parent_id: Mapped[str | None] = mapped_column(
         String(36),
         ForeignKey("agents.id", ondelete="SET NULL"),

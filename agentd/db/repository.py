@@ -155,15 +155,18 @@ class AgentdRepository:
         task_id: str,
         run_id: str,
         role: str,
+        goal: str = "",
         parent_id: str | None = None,
         depth: int = 0,
         workspace_path: str | None = None,
+        agent_id: str | None = None,
     ) -> AgentModel:
         agent = AgentModel(
-            id=str(uuid.uuid4()),
+            id=agent_id or str(uuid.uuid4()),
             task_id=task_id,
             run_id=run_id,
             role=role,
+            goal=goal,
             parent_id=parent_id,
             depth=depth,
             status=AgentStatus.ACTIVE.value,
@@ -184,11 +187,58 @@ class AgentdRepository:
                 "role": role,
                 "depth": depth,
                 "parent_id": parent_id,
+                "goal": goal[:200],
             },
         )
         await self.session.commit()
         await self.session.refresh(agent)
         return agent
+
+    async def count_task_agents(self, task_id: str) -> int:
+        from sqlalchemy import func
+
+        stmt = select(func.count()).select_from(AgentModel).where(AgentModel.task_id == task_id)
+        count = await self.session.scalar(stmt)
+        return int(count or 0)
+
+    async def count_children(self, parent_id: str) -> int:
+        from sqlalchemy import func
+
+        stmt = select(func.count()).select_from(AgentModel).where(AgentModel.parent_id == parent_id)
+        count = await self.session.scalar(stmt)
+        return int(count or 0)
+
+    async def cancel_active_agents_for_task(self, task_id: str, reason: str) -> int:
+        stmt = select(AgentModel).where(
+            AgentModel.task_id == task_id,
+            AgentModel.status.in_([AgentStatus.INITIALIZING.value, AgentStatus.ACTIVE.value]),
+        )
+        active_agents = list((await self.session.scalars(stmt)).all())
+        now = utc_now()
+        for ag in active_agents:
+            ag.status = AgentStatus.CANCELLED.value
+            ag.finished_at = now
+            ag.result_json = AgentResult(
+                status="cancelled",
+                summary=reason,
+                artifacts=[],
+                tokens_used=ag.tokens_used,
+                steps_taken=ag.steps_taken,
+            ).model_dump()
+            await self.record_event(
+                task_id=ag.task_id,
+                run_id=ag.run_id,
+                agent_id=ag.id,
+                event_type=EventType.AGENT_STATUS,
+                payload={
+                    "status": AgentStatus.CANCELLED.value,
+                    "role": ag.role,
+                    "reason": reason,
+                },
+            )
+        if active_agents:
+            await self.session.commit()
+        return len(active_agents)
 
     async def record_step_usage(
         self,
