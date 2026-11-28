@@ -1,4 +1,4 @@
-"""Daemon-enforced multi-agent tree coordinator, workspace isolation, and budget guard."""
+"""Daemon-enforced multi-agent tree coordinator, checkpoint recovery, workspace isolation, and budget guard."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from agentd.db.models import AgentModel, TaskModel
 from agentd.db.repository import AgentdRepository
 from agentd.db.session import DatabaseManager
 from agentd.schemas.agent import (
+    AgentMessage,
     AgentResult,
     AgentStatus,
     SpawnAgentArgs,
@@ -48,8 +49,12 @@ class MaxStepsExceededError(AgentLoopError):
 AgentCoroFactory = Callable[[AgentModel], Coroutine[Any, Any, AgentResult]]
 
 
+async def _completed_result_coro(result: AgentResult) -> AgentResult:
+    return result
+
+
 class TaskTreeCoordinator:
-    """Enforces hard daemon limits across the entire agent tree of a single task."""
+    """Enforces hard daemon limits and coordinates checkpoint recovery across a task's agent tree."""
 
     def __init__(
         self,
@@ -76,27 +81,110 @@ class TaskTreeCoordinator:
         ws.mkdir(parents=True, exist_ok=True)
         return ws
 
-    async def create_root_agent(self, role: str = "supervisor") -> AgentModel:
+    async def initialize_or_resume_root(self, role: str = "supervisor") -> AgentModel:
+        """Creates a fresh root supervisor or reconstructs an interrupted agent tree from SQLite."""
         async with self._lock:
-            agent_id = str(uuid.uuid4())
-            ws = self.create_isolated_workspace(agent_id)
             async with self.db.session() as session:
                 repo = AgentdRepository(session)
-                agent = await repo.create_agent(
-                    agent_id=agent_id,
-                    task_id=self.task.id,
-                    run_id=self.task.run_id,
-                    role=role,
-                    goal=self.task.goal,
-                    parent_id=None,
-                    depth=0,
-                    workspace_path=str(ws),
-                )
-            self._parent_map[agent.id] = None
-            return agent
+                existing_agents = await repo.list_agents_for_task(self.task.id)
+
+            if not existing_agents:
+                agent_id = str(uuid.uuid4())
+                ws = self.create_isolated_workspace(agent_id)
+                async with self.db.session() as session:
+                    repo = AgentdRepository(session)
+                    agent = await repo.create_agent(
+                        agent_id=agent_id,
+                        task_id=self.task.id,
+                        run_id=self.task.run_id,
+                        role=role,
+                        goal=self.task.goal,
+                        parent_id=None,
+                        depth=0,
+                        workspace_path=str(ws),
+                    )
+                self._parent_map[agent.id] = None
+                return agent
+
+            # Reconstruct parent map across entire persisted tree
+            for ag in existing_agents:
+                self._parent_map[ag.id] = ag.parent_id
+                if ag.workspace_path:
+                    Path(ag.workspace_path).mkdir(parents=True, exist_ok=True)
+
+            roots = [ag for ag in existing_agents if ag.parent_id is None]
+            root_agent = roots[0] if roots else existing_agents[0]
+
+            async with self.db.session() as session:
+                repo = AgentdRepository(session)
+                if root_agent.status != AgentStatus.COMPLETED.value:
+                    root_agent = await repo.mark_agent_resumed(root_agent.id, self.task.run_id)
+
+            # Reattach sub-agents in breadth-first order (completed ones cached, interrupted ones resumed)
+            sub_agents = sorted(
+                [ag for ag in existing_agents if ag.id != root_agent.id],
+                key=lambda x: (x.depth, x.created_at),
+            )
+            for sub in sub_agents:
+                if sub.status == AgentStatus.COMPLETED.value and sub.result_json is not None:
+                    cached = AgentResult.model_validate(sub.result_json)
+                    self._agent_tasks[sub.id] = asyncio.create_task(
+                        _completed_result_coro(cached),
+                        name=f"reused-subagent-{sub.id[:8]}",
+                    )
+                    async with self.db.session() as session:
+                        await AgentdRepository(session).record_event(
+                            task_id=self.task.id,
+                            run_id=self.task.run_id,
+                            agent_id=sub.id,
+                            event_type=EventType.RECOVERY,
+                            payload={
+                                "action": "subagent_reused_from_checkpoint",
+                                "role": sub.role,
+                                "depth": sub.depth,
+                                "tokens_used": sub.tokens_used,
+                            },
+                            auto_commit=True,
+                        )
+                elif sub.status == AgentStatus.FAILED.value and sub.result_json is not None:
+                    cached_fail = AgentResult.model_validate(sub.result_json)
+                    self._agent_tasks[sub.id] = asyncio.create_task(
+                        _completed_result_coro(cached_fail),
+                        name=f"failed-subagent-{sub.id[:8]}",
+                    )
+                else:
+                    async with self.db.session() as session:
+                        resumed_sub = await AgentdRepository(session).mark_agent_resumed(
+                            sub.id,
+                            self.task.run_id,
+                        )
+                    bg_task = asyncio.create_task(
+                        self._agent_coro_factory(resumed_sub),
+                        name=f"resumed-subagent-{resumed_sub.role}-{resumed_sub.id[:8]}",
+                    )
+                    self._agent_tasks[resumed_sub.id] = bg_task
+
+            return root_agent
 
     def register_root_task(self, agent_id: str, task_handle: asyncio.Task[AgentResult]) -> None:
         self._agent_tasks[agent_id] = task_handle
+
+    async def save_checkpoint(
+        self,
+        agent_id: str,
+        messages: list[AgentMessage],
+        step_number: int,
+        emit_event: bool = False,
+    ) -> None:
+        async with self._lock:
+            async with self.db.session() as session:
+                await AgentdRepository(session).save_agent_checkpoint(
+                    agent_id=agent_id,
+                    run_id=self.task.run_id,
+                    messages=messages,
+                    step_number=step_number,
+                    emit_event=emit_event,
+                )
 
     async def check_pre_step_budget(self, step: int) -> None:
         async with self._lock:
@@ -429,8 +517,12 @@ class TaskTreeCoordinator:
             if handle is not current_task and not handle.done():
                 handle.cancel()
 
-    async def shutdown_tree(self, reason: str = "Task execution concluded") -> None:
-        """Cancels and awaits any remaining running agent tasks in the tree."""
+    async def shutdown_tree(
+        self,
+        reason: str = "Task execution concluded",
+        preserve_for_resume: bool = False,
+    ) -> None:
+        """Cancels and awaits remaining coroutines; preserves active DB rows if daemon is restarting."""
         current = asyncio.current_task()
         pending = [
             t for t in self._agent_tasks.values() if t is not current and not t.done()
@@ -440,8 +532,9 @@ class TaskTreeCoordinator:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
 
-        async with self.db.session() as session:
-            await AgentdRepository(session).cancel_active_agents_for_task(
-                task_id=self.task.id,
-                reason=reason,
-            )
+        if not preserve_for_resume:
+            async with self.db.session() as session:
+                await AgentdRepository(session).cancel_active_agents_for_task(
+                    task_id=self.task.id,
+                    reason=reason,
+                )

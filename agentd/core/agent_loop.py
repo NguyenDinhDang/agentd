@@ -1,4 +1,4 @@
-"""Bounded multi-agent execution loop enforced by the daemon."""
+"""Bounded multi-agent execution loop with durable SQLite message checkpointing and resume."""
 
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from agentd.core.tree_runtime import (
 from agentd.db.models import AgentModel, TaskModel
 from agentd.db.repository import AgentdRepository
 from agentd.db.session import DatabaseManager
-from agentd.schemas.agent import AgentMessage, AgentResult, AgentStatus
+from agentd.schemas.agent import AgentMessage, AgentResult, AgentStatus, ToolCallRequest
 
 
 class SingleAgentRunner:
-    """Executes the supervisor and any spawned sub-agents within a TaskTreeCoordinator."""
+    """Executes the supervisor and spawned sub-agents with durable step checkpoints."""
 
     def __init__(
         self,
@@ -44,11 +44,15 @@ class SingleAgentRunner:
             settings=self.settings,
             agent_coro_factory=lambda child: self._run_subagent_safe(child, coordinator),
         )
-        root_agent = await coordinator.create_root_agent(role="supervisor")
+        root_agent = await coordinator.initialize_or_resume_root(role="supervisor")
+        if root_agent.status == AgentStatus.COMPLETED.value and root_agent.result_json is not None:
+            return AgentResult.model_validate(root_agent.result_json)
+
         current = asyncio.current_task()
         if current is not None:
             coordinator.register_root_task(root_agent.id, current)  # type: ignore[arg-type]
 
+        daemon_interrupted = False
         try:
             result = await self._execute_agent_loop(root_agent, coordinator)
             if coordinator.abort_error is not None:
@@ -60,32 +64,37 @@ class SingleAgentRunner:
                     root_agent.id,
                     AgentStatus.CANCELLED,
                     str(coordinator.abort_error),
-                    0,
-                    0,
+                    root_agent.tokens_used,
+                    root_agent.steps_taken,
                 )
                 raise coordinator.abort_error from None
+            daemon_interrupted = True
             raise
         finally:
-            await coordinator.shutdown_tree(reason="Parent task finished")
+            await coordinator.shutdown_tree(
+                reason="Parent task finished",
+                preserve_for_resume=daemon_interrupted,
+            )
 
     async def _run_subagent_safe(
         self,
         agent: AgentModel,
         coordinator: TaskTreeCoordinator,
     ) -> AgentResult:
-        """Runs a spawned sub-agent; returns structured failure result on local error, re-raises tree abort."""
+        """Runs a spawned or resumed sub-agent; preserves state if interrupted by daemon shutdown."""
         try:
             return await self._execute_agent_loop(agent, coordinator)
         except BudgetExceededError:
             raise
         except asyncio.CancelledError:
-            await self._mark_agent_status(
-                agent.id,
-                AgentStatus.CANCELLED,
-                "Cancelled because task agent tree was halted.",
-                agent.tokens_used,
-                agent.steps_taken,
-            )
+            if coordinator.abort_error is not None:
+                await self._mark_agent_status(
+                    agent.id,
+                    AgentStatus.CANCELLED,
+                    "Cancelled because task agent tree was halted.",
+                    agent.tokens_used,
+                    agent.steps_taken,
+                )
             raise
         except AgentLoopError as exc:
             if coordinator.abort_error is not None:
@@ -111,17 +120,33 @@ class SingleAgentRunner:
         )
         can_spawn_more = agent.depth < self.settings.max_depth
 
-        messages: list[AgentMessage] = [
-            AgentMessage(role="system", content=role_spec.system_prompt, step=0),
-            AgentMessage(role="user", content=agent.goal or coordinator.task.goal, step=0),
-        ]
+        if agent.messages_json:
+            messages = [AgentMessage.model_validate(m) for m in agent.messages_json]
+            steps_completed = agent.steps_taken
+        else:
+            messages = [
+                AgentMessage(role="system", content=role_spec.system_prompt, step=0),
+                AgentMessage(role="user", content=agent.goal or coordinator.task.goal, step=0),
+            ]
+            steps_completed = 0
+            await coordinator.save_checkpoint(agent.id, messages, step_number=0, emit_event=False)
 
-        agent_tokens = 0
-        steps_completed = 0
+        agent_tokens = agent.tokens_used
 
         try:
             async with asyncio.timeout(timeout_seconds):
-                for step in range(1, max_steps + 1):
+                # Replay any pending tool calls from an interrupted step before advancing
+                pending_final = await self._replay_incomplete_step_if_needed(
+                    agent=agent,
+                    coordinator=coordinator,
+                    messages=messages,
+                    steps_completed=steps_completed,
+                    agent_tokens=agent_tokens,
+                )
+                if pending_final is not None:
+                    return pending_final
+
+                for step in range(steps_completed + 1, max_steps + 1):
                     await coordinator.check_pre_step_budget(step)
 
                     llm_resp = await self.llm_client.generate(
@@ -148,43 +173,30 @@ class SingleAgentRunner:
                             tool_calls=llm_resp.tool_calls,
                         )
                     )
+                    await coordinator.save_checkpoint(
+                        agent.id,
+                        messages,
+                        step_number=step,
+                        emit_event=True,
+                    )
 
                     if llm_resp.tool_calls:
-                        for tc in llm_resp.tool_calls:
-                            tool_res = await coordinator.execute_tool_call(agent, tc)
-                            messages.append(
-                                AgentMessage(
-                                    role="tool",
-                                    tool_call_id=tc.id,
-                                    content=json.dumps(
-                                        tool_res.model_dump(mode="json"),
-                                        ensure_ascii=False,
-                                    ),
-                                    step=step,
-                                )
-                            )
+                        await self._execute_and_checkpoint_tools(
+                            agent=agent,
+                            coordinator=coordinator,
+                            messages=messages,
+                            tool_calls=llm_resp.tool_calls,
+                            step=step,
+                        )
                         continue
 
                     if llm_resp.is_final:
-                        clean_summary = llm_resp.content.removeprefix(FINAL_PREFIX).strip()
-                        artifacts = self._write_workspace_summary_artifact(
+                        return await self._finalize_completed_agent(
                             agent=agent,
-                            summary=clean_summary,
+                            raw_content=llm_resp.content,
+                            agent_tokens=agent_tokens,
+                            steps_completed=steps_completed,
                         )
-                        result = AgentResult(
-                            status="completed",
-                            summary=clean_summary,
-                            artifacts=artifacts,
-                            tokens_used=agent_tokens,
-                            steps_taken=steps_completed,
-                        )
-                        async with self.db.session() as session:
-                            await AgentdRepository(session).finish_agent(
-                                agent_id=agent.id,
-                                status=AgentStatus.COMPLETED,
-                                result=result,
-                            )
-                        return result
 
                     messages.append(
                         AgentMessage(
@@ -192,6 +204,12 @@ class SingleAgentRunner:
                             content="Continue reasoning and provide FINAL_ANSWER: when complete.",
                             step=step,
                         )
+                    )
+                    await coordinator.save_checkpoint(
+                        agent.id,
+                        messages,
+                        step_number=step,
+                        emit_event=False,
                     )
 
                 raise MaxStepsExceededError(
@@ -238,6 +256,122 @@ class SingleAgentRunner:
                 steps_completed,
             )
             raise AgentLoopError(err_msg) from exc
+
+    async def _replay_incomplete_step_if_needed(
+        self,
+        agent: AgentModel,
+        coordinator: TaskTreeCoordinator,
+        messages: list[AgentMessage],
+        steps_completed: int,
+        agent_tokens: int,
+    ) -> AgentResult | None:
+        if not messages or steps_completed == 0:
+            return None
+
+        last_assistant_idx: int | None = None
+        for idx in range(len(messages) - 1, -1, -1):
+            if messages[idx].role == "assistant":
+                last_assistant_idx = idx
+                break
+
+        if last_assistant_idx is None:
+            return None
+
+        last_assistant = messages[last_assistant_idx]
+        if last_assistant.tool_calls:
+            done_ids = {
+                m.tool_call_id
+                for m in messages[last_assistant_idx + 1 :]
+                if m.role == "tool" and m.tool_call_id
+            }
+            pending_calls = [tc for tc in last_assistant.tool_calls if tc.id not in done_ids]
+            if pending_calls:
+                await self._execute_and_checkpoint_tools(
+                    agent=agent,
+                    coordinator=coordinator,
+                    messages=messages,
+                    tool_calls=pending_calls,
+                    step=steps_completed,
+                )
+            return None
+
+        if messages[-1].role == "assistant":
+            if last_assistant.content.startswith(FINAL_PREFIX):
+                return await self._finalize_completed_agent(
+                    agent=agent,
+                    raw_content=last_assistant.content,
+                    agent_tokens=agent_tokens,
+                    steps_completed=steps_completed,
+                )
+            messages.append(
+                AgentMessage(
+                    role="user",
+                    content="Continue reasoning and provide FINAL_ANSWER: when complete.",
+                    step=steps_completed,
+                )
+            )
+            await coordinator.save_checkpoint(
+                agent.id,
+                messages,
+                step_number=steps_completed,
+                emit_event=False,
+            )
+        return None
+
+    async def _execute_and_checkpoint_tools(
+        self,
+        agent: AgentModel,
+        coordinator: TaskTreeCoordinator,
+        messages: list[AgentMessage],
+        tool_calls: list[ToolCallRequest],
+        step: int,
+    ) -> None:
+        for tc in tool_calls:
+            tool_res = await coordinator.execute_tool_call(agent, tc)
+            messages.append(
+                AgentMessage(
+                    role="tool",
+                    tool_call_id=tc.id,
+                    content=json.dumps(
+                        tool_res.model_dump(mode="json"),
+                        ensure_ascii=False,
+                    ),
+                    step=step,
+                )
+            )
+            await coordinator.save_checkpoint(
+                agent.id,
+                messages,
+                step_number=step,
+                emit_event=False,
+            )
+
+    async def _finalize_completed_agent(
+        self,
+        agent: AgentModel,
+        raw_content: str,
+        agent_tokens: int,
+        steps_completed: int,
+    ) -> AgentResult:
+        clean_summary = raw_content.removeprefix(FINAL_PREFIX).strip()
+        artifacts = self._write_workspace_summary_artifact(
+            agent=agent,
+            summary=clean_summary,
+        )
+        result = AgentResult(
+            status="completed",
+            summary=clean_summary,
+            artifacts=artifacts,
+            tokens_used=agent_tokens,
+            steps_taken=steps_completed,
+        )
+        async with self.db.session() as session:
+            await AgentdRepository(session).finish_agent(
+                agent_id=agent.id,
+                status=AgentStatus.COMPLETED,
+                result=result,
+            )
+        return result
 
     def _write_workspace_summary_artifact(
         self,
