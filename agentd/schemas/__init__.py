@@ -19,6 +19,7 @@ from agentd.schemas.agent import (
 )
 from agentd.schemas.event import EventCreate, EventResponse, EventType
 from agentd.schemas.task import ApprovalResponse, ApprovalStatus, TaskCreate, TaskResponse, TaskStatus
+from agentd.schemas.watch import ReviewerStats, TaskStage, WatchSnapshotResponse, WatchTreeSyncPayload
 
 __all__ = [
     "AgentMessage",
@@ -43,5 +44,9 @@ __all__ = [
     "ToolCallResult",
     "WaitForArgs",
     "WaitForOutput",
+    "WatchSnapshotResponse",
+    "WatchTreeSyncPayload",
     "WriteWorkspaceFileArgs",
+    "ReviewerStats",
+    "TaskStage",
 ]

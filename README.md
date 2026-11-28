@@ -24,7 +24,8 @@ $env:AGENTD_LLM_MODEL = "gemini-3.8-flash-low"
 .\.venv\Scripts\agents ls
 .\.venv\Scripts\agents tree <task_id>
 
-# 4. Theo dõi event logs theo thời gian thực (hỗ trợ lọc --run-id, --type)
+# 4. Mở dashboard thời gian thực (Textual TUI) hoặc theo dõi event logs
+.\.venv\Scripts\agents watch <task_id>
 .\.venv\Scripts\agents logs <task_id> -f
 
 # 5. Duyệt hành động nhạy cảm (run_shell sandbox / mở trình duyệt Cốc Cốc) hoặc ngắt khẩn cấp

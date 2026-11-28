@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import time
+from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from agentd import __version__
@@ -14,7 +18,8 @@ from agentd.db.models import AgentModel
 from agentd.db.repository import AgentdRepository, AmbiguousTaskPrefixError
 from agentd.schemas.agent import AgentStatus, AgentTreeNode, TaskTreeResponse
 from agentd.schemas.event import EventResponse
-from agentd.schemas.task import ApprovalResponse, TaskCreate, TaskResponse
+from agentd.schemas.task import ApprovalResponse, TaskCreate, TaskResponse, TaskStatus
+from agentd.schemas.watch import WatchSnapshotResponse, WatchTreeSyncPayload
 
 if TYPE_CHECKING:
     from agentd.daemon.app import DaemonRuntime
@@ -153,14 +158,18 @@ def _build_agent_tree(agents: list[AgentModel]) -> tuple[list[AgentTreeNode], in
         nodes_by_id[ag.id] = AgentTreeNode(
             id=ag.id,
             role=ag.role,
+            model=ag.model or "",
             goal=ag.goal or "",
             depth=ag.depth,
             status=AgentStatus(ag.status),
             tokens_used=ag.tokens_used,
             steps_taken=ag.steps_taken,
+            max_steps=ag.max_steps,
             workspace_path=ag.workspace_path,
             summary=summary,
             artifacts=list(artifacts) if isinstance(artifacts, list) else [],
+            created_at=ag.created_at,
+            finished_at=ag.finished_at,
             children=[],
         )
 
@@ -197,6 +206,133 @@ async def get_task_tree(task_id: str, request: Request) -> TaskTreeResponse:
         total_agents=len(agents),
         max_depth_reached=max_depth,
         roots=roots,
+    )
+
+
+@router.get("/tasks/{task_id}/watch-snapshot", response_model=WatchSnapshotResponse)
+async def get_watch_snapshot(task_id: str, request: Request) -> WatchSnapshotResponse:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Task '{task_id}' not found.",
+            )
+        agents = await repo.list_agents_for_task(task.id)
+        events = await repo.list_events(task_id=task.id, after_id=0, limit=2000)
+
+    roots, max_depth = _build_agent_tree(agents)
+    task_resp = TaskResponse.model_validate(task)
+    tree_resp = TaskTreeResponse(
+        task=task_resp,
+        total_agents=len(agents),
+        max_depth_reached=max_depth,
+        roots=roots,
+    )
+    event_resps = [EventResponse.model_validate(e) for e in events]
+    last_id = event_resps[-1].id if event_resps else 0
+    return WatchSnapshotResponse(
+        task=task_resp,
+        tree=tree_resp,
+        events=event_resps,
+        last_event_id=last_id,
+        max_total_agents=runtime.settings.max_total_agents,
+        max_depth=runtime.settings.max_depth,
+        max_children=runtime.settings.max_children,
+    )
+
+
+@router.get("/tasks/{task_id}/stream")
+async def stream_task_events(
+    task_id: str,
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    poll_ms: int = Query(default=80, ge=20, le=2000),
+    max_seconds: float = Query(default=600.0, gt=0.5, le=3600.0),
+) -> StreamingResponse:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            initial_task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if initial_task is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Task '{task_id}' not found.",
+            )
+        resolved_task_id = initial_task.id
+
+    async def _sse_generator() -> AsyncIterator[str]:
+        cursor = after_id
+        last_status = ""
+        deadline = time.monotonic() + max_seconds
+        last_heartbeat = time.monotonic()
+        terminal_values = {
+            TaskStatus.COMPLETED.value,
+            TaskStatus.FAILED.value,
+            TaskStatus.CANCELLED.value,
+        }
+
+        while time.monotonic() < deadline:
+            if await request.is_disconnected():
+                break
+
+            async with runtime.db.session() as session:
+                repo = AgentdRepository(session)
+                curr_task = await repo.resolve_task(resolved_task_id)
+                if curr_task is None:
+                    break
+                new_events = await repo.list_events(
+                    task_id=resolved_task_id,
+                    after_id=cursor,
+                    limit=500,
+                )
+                need_tree_sync = bool(new_events) or (curr_task.status != last_status)
+                agents = await repo.list_agents_for_task(resolved_task_id) if need_tree_sync else []
+
+            for ev in new_events:
+                cursor = ev.id
+                ev_json = EventResponse.model_validate(ev).model_dump_json()
+                yield f"id: {ev.id}\nevent: agent_event\ndata: {ev_json}\n\n"
+
+            if need_tree_sync:
+                last_status = curr_task.status
+                roots, max_depth = _build_agent_tree(agents)
+                sync_payload = WatchTreeSyncPayload(
+                    task=TaskResponse.model_validate(curr_task),
+                    total_agents=len(agents),
+                    max_depth_reached=max_depth,
+                    roots=roots,
+                )
+                yield f"event: tree_sync\ndata: {sync_payload.model_dump_json()}\n\n"
+
+            if curr_task.status in terminal_values:
+                done_json = json.dumps({"task_id": resolved_task_id, "status": curr_task.status})
+                yield f"event: stream_complete\ndata: {done_json}\n\n"
+                break
+
+            now = time.monotonic()
+            if now - last_heartbeat >= 1.5:
+                last_heartbeat = now
+                yield ": keepalive\n\n"
+
+            await asyncio.sleep(poll_ms / 1000.0)
+
+    return StreamingResponse(
+        _sse_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
     )
 
 
