@@ -64,7 +64,7 @@ class Settings(BaseSettings):
     llm_provider: Literal["mock", "openai", "antigravity"] = "mock"
     llm_model: str = "gemini-3.8-flash-low"
     agy_binary: str = "agy"
-    agy_effort: Literal["low", "medium", "high"] = "low"
+    agy_effort: Literal["low", "medium", "high"] | None = None
     agy_turn_timeout_seconds: int = Field(default=90, ge=5, le=300)
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: SecretStr | None = None

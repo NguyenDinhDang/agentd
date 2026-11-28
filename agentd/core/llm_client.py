@@ -420,7 +420,7 @@ class AntigravityCLIClient:
         data_dir: Path,
         model: str = "gemini-3.8-flash-low",
         agy_binary: str = "agy",
-        effort: str = "low",
+        effort: str | None = None,
         max_calls: int = 20,
         turn_timeout_seconds: int = 90,
     ) -> None:
@@ -612,10 +612,6 @@ class AntigravityCLIClient:
             prompt,
             "--output-format",
             "json",
-            "--model",
-            self._model,
-            "--effort",
-            self._effort,
             "--mode",
             "plan",
             "--disable-slash-commands",
@@ -624,8 +620,48 @@ class AntigravityCLIClient:
             "--json-schema",
             str(schema_path),
         ]
+        if self._model:
+            cmd.extend(["--model", self._model])
+        if self._effort:
+            cmd.extend(["--effort", self._effort])
 
         start = time.perf_counter()
+        stdout_text, stderr_text, returncode = await self._invoke_agy_subprocess(cmd)
+        if returncode != 0 and "invalid model selection" in (stderr_text + stdout_text).lower():
+            # Fallback to agy's active user-configured model without --model / --effort overrides
+            fallback_cmd = [
+                self._agy_bin,
+                "--print",
+                prompt,
+                "--output-format",
+                "json",
+                "--mode",
+                "plan",
+                "--disable-slash-commands",
+                "--print-timeout",
+                f"{self._turn_timeout}s",
+                "--json-schema",
+                str(schema_path),
+            ]
+            stdout_text, stderr_text, returncode = await self._invoke_agy_subprocess(fallback_cmd)
+
+        self.calls_made += 1
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+
+        if returncode != 0:
+            raise RuntimeError(
+                f"agy CLI exited with code {returncode}: {stderr_text or stdout_text[:300]}"
+            )
+
+        return self.parse_agy_json_output(
+            raw_stdout=stdout_text,
+            model=self._model or "agy-default",
+            latency_ms=latency_ms,
+            step=step,
+            max_steps=max_steps,
+        )
+
+    async def _invoke_agy_subprocess(self, cmd: list[str]) -> tuple[str, str, int]:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -641,23 +677,10 @@ class AntigravityCLIClient:
             proc.kill()
             await proc.communicate()
             raise
-
-        self.calls_made += 1
-        latency_ms = round((time.perf_counter() - start) * 1000, 2)
-        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
-        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"agy CLI exited with code {proc.returncode}: {stderr_text or stdout_text[:300]}"
-            )
-
-        return self.parse_agy_json_output(
-            raw_stdout=stdout_text,
-            model=self._model,
-            latency_ms=latency_ms,
-            step=step,
-            max_steps=max_steps,
+        return (
+            stdout_bytes.decode("utf-8", errors="replace").strip(),
+            stderr_bytes.decode("utf-8", errors="replace").strip(),
+            int(proc.returncode or 0),
         )
 
 
