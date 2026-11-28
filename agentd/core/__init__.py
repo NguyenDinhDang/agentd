@@ -1,14 +1,21 @@
-"""Core agent execution loop, LLM client abstraction, and background task worker."""
+"""Core agent execution loop, tree runtime, LLM client abstraction, and background worker."""
 
-from agentd.core.agent_loop import (
+from agentd.core.agent_loop import SingleAgentRunner
+from agentd.core.llm_client import (
+    LLMClient,
+    LLMResponse,
+    MockLLMClient,
+    ScriptedLLMClient,
+    build_llm_client,
+)
+from agentd.core.task_queue import TaskWorker
+from agentd.core.tree_runtime import (
     AgentLoopError,
     AgentTimeoutError,
     BudgetExceededError,
     MaxStepsExceededError,
-    SingleAgentRunner,
+    TaskTreeCoordinator,
 )
-from agentd.core.llm_client import LLMClient, LLMResponse, MockLLMClient, build_llm_client
-from agentd.core.task_queue import TaskWorker
 
 __all__ = [
     "AgentLoopError",
@@ -18,7 +25,9 @@ __all__ = [
     "LLMResponse",
     "MaxStepsExceededError",
     "MockLLMClient",
+    "ScriptedLLMClient",
     "SingleAgentRunner",
+    "TaskTreeCoordinator",
     "TaskWorker",
     "build_llm_client",
 ]
