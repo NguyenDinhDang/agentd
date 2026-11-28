@@ -387,7 +387,7 @@ class SingleAgentRunner:
             f"# Agent Summary ({agent.role})\n\n- Agent ID: `{agent.id}`\n- Depth: `{agent.depth}`\n\n{summary}\n",
             encoding="utf-8",
         )
-        return [artifact_path.as_posix()]
+        return [p.as_posix() for p in sorted(ws_dir.rglob("*")) if p.is_file()]
 
     async def _mark_agent_status(
         self,

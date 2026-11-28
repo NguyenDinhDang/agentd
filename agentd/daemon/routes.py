@@ -46,7 +46,12 @@ async def health_check() -> HealthResponse:
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def submit_task(payload: TaskCreate, request: Request) -> TaskResponse:
     runtime = _get_runtime(request)
-    budget = payload.token_budget or runtime.settings.default_task_token_budget
+    default_budget = (
+        max(runtime.settings.default_task_token_budget, 100000)
+        if runtime.settings.llm_provider == "antigravity"
+        else runtime.settings.default_task_token_budget
+    )
+    budget = payload.token_budget or default_budget
     async with runtime.db.session() as session:
         repo = AgentdRepository(session)
         task = await repo.create_task(goal=payload.goal, token_budget=budget)

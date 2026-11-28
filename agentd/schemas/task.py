@@ -22,7 +22,7 @@ class TaskCreate(BaseModel):
     token_budget: int | None = Field(
         default=None,
         ge=100,
-        le=500000,
+        le=2000000,
         description="Optional token budget override for this task",
     )
 

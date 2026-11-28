@@ -2,6 +2,7 @@
 
 from agentd.core.agent_loop import SingleAgentRunner
 from agentd.core.llm_client import (
+    AntigravityCLIClient,
     LLMClient,
     LLMResponse,
     MockLLMClient,
@@ -20,6 +21,7 @@ from agentd.core.tree_runtime import (
 __all__ = [
     "AgentLoopError",
     "AgentTimeoutError",
+    "AntigravityCLIClient",
     "BudgetExceededError",
     "LLMClient",
     "LLMResponse",

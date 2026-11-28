@@ -1,13 +1,15 @@
-"""LLM client interfaces with structured tool-calling, call caps, and secret isolation."""
+"""LLM client interfaces supporting Mock, Antigravity CLI (`agy --print`), and OpenAI-compatible APIs."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import os
+import shutil
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import httpx
@@ -32,7 +34,7 @@ AGENT_TOOLS_OPENAI_SCHEMA: list[dict[str, Any]] = [
                 "properties": {
                     "role": {
                         "type": "string",
-                        "description": "Role name from roles.yaml (e.g. researcher, coder, reviewer).",
+                        "description": "Role name from roles.yaml (researcher, coder, reviewer).",
                     },
                     "goal": {
                         "type": "string",
@@ -61,7 +63,82 @@ AGENT_TOOLS_OPENAI_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_workspace_file",
+            "description": "Write a text/code file inside this agent's isolated workspace directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Relative filename inside workspace (e.g. 'login.html').",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete UTF-8 text content of the file.",
+                    },
+                },
+                "required": ["filename", "content"],
+            },
+        },
+    },
 ]
+
+AGY_TURN_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "thought": {
+            "type": "string",
+            "description": "Concise reasoning for the current step.",
+        },
+        "tool_calls": {
+            "type": "array",
+            "description": "Zero or more daemon tools to invoke on this step. Leave empty when concluding.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "enum": ["spawn_agent", "wait_for", "write_workspace_file"],
+                    },
+                    "role": {
+                        "type": "string",
+                        "description": "For spawn_agent: role name from [researcher, coder, reviewer].",
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "For spawn_agent: detailed goal for the sub-agent.",
+                    },
+                    "agent_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "For wait_for: list of spawned sub-agent UUIDs.",
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "For write_workspace_file: relative path like 'login.html'.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "For write_workspace_file: full file content.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+        "is_final": {
+            "type": "boolean",
+            "description": "Set true ONLY when tool_calls is empty and the goal is completely fulfilled.",
+        },
+        "final_summary": {
+            "type": "string",
+            "description": "Final structured summary when is_final is true (empty string otherwise).",
+        },
+    },
+    "required": ["thought", "tool_calls", "is_final", "final_summary"],
+}
 
 
 class LLMCallLimitError(RuntimeError):
@@ -83,7 +160,7 @@ class LLMResponse(BaseModel):
 
 
 class LLMClient(Protocol):
-    """Protocol implemented by deterministic mock, scripted, and real LLM providers."""
+    """Protocol implemented by deterministic mock, scripted, Antigravity CLI, and HTTP LLM providers."""
 
     async def generate(
         self,
@@ -141,7 +218,6 @@ class MockLLMClient:
         total_tokens = prompt_tokens + completion_tokens
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
 
-        # Optional supervisor delegation workflow for G2+
         if tools_enabled and depth == 0 and role == "supervisor" and self.delegate_roles:
             if step == 1:
                 tool_calls = [
@@ -198,7 +274,6 @@ class MockLLMClient:
                         latency_ms=latency_ms,
                     )
 
-            # Step >= 3: Synthesize structured sub-agent outputs
             sub_summaries: list[str] = []
             for msg in messages:
                 if msg.role == "tool":
@@ -283,6 +358,242 @@ class ScriptedLLMClient:
         self.calls_made += 1
         await asyncio.sleep(0)
         return self._decision_fn(messages, step, max_steps, role, depth)
+
+
+class AntigravityCLIClient:
+    """Executes reasoning turns via local `agy --print --output-format json --json-schema`."""
+
+    def __init__(
+        self,
+        data_dir: Path,
+        model: str = "gemini-3.8-flash-low",
+        agy_binary: str = "agy",
+        effort: str = "low",
+        max_calls: int = 20,
+        turn_timeout_seconds: int = 90,
+    ) -> None:
+        self._data_dir = data_dir
+        self._model = model
+        self._agy_bin = shutil.which(agy_binary) or agy_binary
+        self._effort = effort
+        self._max_calls = min(max_calls, 20)
+        self._turn_timeout = turn_timeout_seconds
+        self.calls_made = 0
+
+    def _ensure_schema_file(self) -> Path:
+        self._data_dir.mkdir(parents=True, exist_ok=True)
+        schema_path = self._data_dir / "agy_turn_schema.json"
+        schema_path.write_text(json.dumps(AGY_TURN_JSON_SCHEMA), encoding="utf-8")
+        return schema_path
+
+    @staticmethod
+    def build_prompt(
+        messages: list[AgentMessage],
+        step: int,
+        max_steps: int,
+        role: str,
+        depth: int,
+        tools_enabled: bool,
+    ) -> str:
+        allowed_tools = (
+            '1. spawn_agent: {"name": "spawn_agent", "role": "coder", "goal": "..."}\n'
+            "   (Allowed roles: researcher, coder, reviewer)\n"
+            '2. wait_for: {"name": "wait_for", "agent_ids": ["<spawned_agent_uuid>"]}\n'
+            '3. write_workspace_file: {"name": "write_workspace_file", "filename": "login.html", "content": "<!DOCTYPE html>..."}\n'
+            if tools_enabled
+            else '1. write_workspace_file: {"name": "write_workspace_file", "filename": "login.html", "content": "<!DOCTYPE html>..."}\n'
+        )
+
+        lines: list[str] = [
+            "You are running inside the `agentd` multi-agent daemon as a pure reasoning engine.",
+            "IMPORTANT: Do NOT invoke any internal CLI/IDE tools or shell commands yourself.",
+            "Respond DIRECTLY with the requested JSON schema object.",
+            f"Current Agent Role: {role} | Tree Depth: {depth} | Step: {step}/{max_steps}",
+            "",
+            "Available Daemon Tools (specify in `tool_calls` array if needed):",
+            allowed_tools.strip(),
+            "",
+            "Execution Rules:",
+            "- If you emit `tool_calls`, set `is_final: false` and `final_summary: \"\"`.",
+            "- When all work is complete (and any requested files have been written via `write_workspace_file` "
+            "or sub-agents awaited via `wait_for`), emit `tool_calls: []`, `is_final: true`, and put your "
+            "clear summary in `final_summary`.",
+            "",
+            "=== CONVERSATION & TOOL HISTORY ===",
+        ]
+
+        for m in messages:
+            if m.role == "system":
+                lines.append(f"[SYSTEM]: {m.content.strip()}")
+            elif m.role == "user":
+                lines.append(f"[USER]: {m.content.strip()}")
+            elif m.role == "assistant":
+                tc_desc = ""
+                if m.tool_calls:
+                    tc_desc = " | tool_calls=" + json.dumps(
+                        [{"id": t.id, "name": t.name, "arguments": t.arguments} for t in m.tool_calls],
+                        ensure_ascii=False,
+                    )
+                lines.append(f"[ASSISTANT step={m.step}]: {m.content.strip()}{tc_desc}")
+            elif m.role == "tool":
+                snippet = m.content if len(m.content) <= 3000 else m.content[:3000] + "...(truncated)"
+                lines.append(f"[TOOL RESULT id={m.tool_call_id}]: {snippet}")
+
+        prompt = "\n".join(lines)
+        return prompt[-24000:] if len(prompt) > 24000 else prompt
+
+    @staticmethod
+    def parse_agy_json_output(raw_stdout: str, model: str, latency_ms: float, step: int, max_steps: int) -> LLMResponse:
+        data = json.loads(raw_stdout)
+        if data.get("status") not in (None, "SUCCESS"):
+            raise RuntimeError(f"agy CLI returned non-success status: {data.get('status')}")
+
+        structured = data.get("structured_output")
+        if not isinstance(structured, dict):
+            raw_resp = str(data.get("response") or "").strip()
+            structured = json.loads(raw_resp)
+
+        thought = str(structured.get("thought") or "").strip()
+        final_summary = str(structured.get("final_summary") or "").strip()
+        raw_calls = structured.get("tool_calls") or []
+
+        parsed_calls: list[ToolCallRequest] = []
+        for item in raw_calls:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            tname = str(item["name"])
+            args: dict[str, Any] = {}
+            if tname == "spawn_agent":
+                args = {
+                    "role": str(item.get("role") or ""),
+                    "goal": str(item.get("goal") or ""),
+                }
+            elif tname == "wait_for":
+                args = {"agent_ids": list(item.get("agent_ids") or [])}
+            elif tname == "write_workspace_file":
+                args = {
+                    "filename": str(item.get("filename") or ""),
+                    "content": str(item.get("content") or ""),
+                }
+            parsed_calls.append(
+                ToolCallRequest(
+                    id=f"call_{uuid.uuid4().hex[:8]}",
+                    name=tname,
+                    arguments=args,
+                )
+            )
+
+        usage = data.get("usage") or {}
+        # Use non-cached + output tokens when cache_read_tokens is reported so cached CLI prompt doesn't skew budget
+        raw_in = int(usage.get("input_tokens", 0))
+        cached_in = int(usage.get("cache_read_tokens", 0))
+        effective_prompt_tokens = max(0, raw_in - cached_in) if cached_in else raw_in
+        completion_tokens = int(usage.get("output_tokens", 0)) + int(usage.get("thinking_tokens", 0))
+        total_tokens = effective_prompt_tokens + completion_tokens
+
+        is_final_flag = bool(structured.get("is_final"))
+        is_final = (not parsed_calls) and (is_final_flag or step == max_steps)
+
+        if is_final:
+            body = final_summary or thought or "Task completed."
+            content = f"{FINAL_PREFIX} {body}"
+            reason: Literal["stop", "final", "step", "tool_calls"] = "final"
+        elif parsed_calls:
+            content = thought or f"Invoking {len(parsed_calls)} tool(s)."
+            reason = "tool_calls"
+        else:
+            content = thought or f"Step {step} reasoning completed."
+            reason = "step"
+
+        return LLMResponse(
+            content=content,
+            tool_calls=parsed_calls,
+            prompt_tokens=effective_prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            finish_reason=reason,
+            is_final=is_final,
+            model=model,
+            latency_ms=latency_ms,
+        )
+
+    async def generate(
+        self,
+        messages: list[AgentMessage],
+        step: int,
+        max_steps: int,
+        role: str = "supervisor",
+        depth: int = 0,
+        tools_enabled: bool = False,
+    ) -> LLMResponse:
+        if self.calls_made >= self._max_calls:
+            raise LLMCallLimitError(
+                f"Exceeded safety cap of {self._max_calls} agy calls in this run."
+            )
+
+        schema_path = self._ensure_schema_file()
+        prompt = self.build_prompt(
+            messages=messages,
+            step=step,
+            max_steps=max_steps,
+            role=role,
+            depth=depth,
+            tools_enabled=tools_enabled,
+        )
+
+        cmd = [
+            self._agy_bin,
+            "--print",
+            prompt,
+            "--output-format",
+            "json",
+            "--model",
+            self._model,
+            "--effort",
+            self._effort,
+            "--mode",
+            "plan",
+            "--disable-slash-commands",
+            "--print-timeout",
+            f"{self._turn_timeout}s",
+            "--json-schema",
+            str(schema_path),
+        ]
+
+        start = time.perf_counter()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=str(self._data_dir.parent),
+        )
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(),
+                timeout=self._turn_timeout + 10,
+            )
+        except TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            raise
+
+        self.calls_made += 1
+        latency_ms = round((time.perf_counter() - start) * 1000, 2)
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace").strip()
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"agy CLI exited with code {proc.returncode}: {stderr_text or stdout_text[:300]}"
+            )
+
+        return self.parse_agy_json_output(
+            raw_stdout=stdout_text,
+            model=self._model,
+            latency_ms=latency_ms,
+            step=step,
+            max_steps=max_steps,
+        )
 
 
 class OpenAICompatibleLLMClient:
@@ -421,6 +732,15 @@ class OpenAICompatibleLLMClient:
 
 
 def build_llm_client(settings: Settings) -> LLMClient:
+    if settings.llm_provider == "antigravity":
+        return AntigravityCLIClient(
+            data_dir=settings.data_dir,
+            model=settings.llm_model,
+            agy_binary=settings.agy_binary,
+            effort=settings.agy_effort,
+            max_calls=settings.llm_max_calls_per_run,
+            turn_timeout_seconds=settings.agy_turn_timeout_seconds,
+        )
     if settings.llm_provider == "openai":
         key = (
             settings.llm_api_key.get_secret_value()

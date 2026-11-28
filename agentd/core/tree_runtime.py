@@ -26,6 +26,7 @@ from agentd.schemas.agent import (
     ToolCallResult,
     WaitForArgs,
     WaitForOutput,
+    WriteWorkspaceFileArgs,
 )
 from agentd.schemas.event import EventType
 
@@ -271,6 +272,8 @@ class TaskTreeCoordinator:
             result = await self._handle_spawn_agent(caller_agent, call)
         elif call.name == "wait_for":
             result = await self._handle_wait_for(caller_agent, call)
+        elif call.name == "write_workspace_file":
+            result = await self._handle_write_workspace_file(caller_agent, call)
         else:
             result = ToolCallResult(
                 tool_call_id=call.id,
@@ -477,6 +480,51 @@ class TaskTreeCoordinator:
             tool_name=call.name,
             ok=True,
             output=out.model_dump(mode="json"),
+        )
+
+    async def _handle_write_workspace_file(
+        self,
+        caller_agent: AgentModel,
+        call: ToolCallRequest,
+    ) -> ToolCallResult:
+        try:
+            args = WriteWorkspaceFileArgs.model_validate(call.arguments)
+        except ValidationError as exc:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={"error": f"Invalid arguments: {exc}"},
+            )
+
+        ws_root = (
+            Path(caller_agent.workspace_path).resolve()
+            if caller_agent.workspace_path
+            else self.create_isolated_workspace(caller_agent.id)
+        )
+        candidate = (ws_root / args.filename).resolve()
+        if not candidate.is_relative_to(ws_root) or candidate == ws_root:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={
+                    "error": f"Path '{args.filename}' escapes agent workspace boundary.",
+                    "limit_violated": "workspace_jail",
+                },
+            )
+
+        candidate.parent.mkdir(parents=True, exist_ok=True)
+        candidate.write_text(args.content, encoding="utf-8")
+        return ToolCallResult(
+            tool_call_id=call.id,
+            tool_name=call.name,
+            ok=True,
+            output={
+                "artifact_path": candidate.as_posix(),
+                "filename": args.filename,
+                "bytes_written": len(args.content.encode("utf-8")),
+            },
         )
 
     def _get_ancestors_and_self(self, agent_id: str) -> set[str]:

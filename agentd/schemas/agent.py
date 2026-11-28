@@ -59,6 +59,13 @@ class WaitForArgs(BaseModel):
     agent_ids: list[str] = Field(..., min_length=1, max_length=20)
 
 
+class WriteWorkspaceFileArgs(BaseModel):
+    """Validated arguments for write_workspace_file(filename, content)."""
+
+    filename: str = Field(..., min_length=1, max_length=255)
+    content: str = Field(..., max_length=200000)
+
+
 class AgentMessage(BaseModel):
     """Typed message exchanged with LLM or tool execution stages."""
 
