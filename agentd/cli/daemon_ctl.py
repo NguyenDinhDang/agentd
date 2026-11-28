@@ -38,6 +38,8 @@ def start_daemon_process(settings: Settings, foreground: bool = False) -> tuple[
     env["AGENTD_HOST"] = settings.host
     env["AGENTD_PORT"] = str(settings.port)
     env["AGENTD_DATA_DIR"] = str(settings.data_dir.resolve())
+    env["AGENTD_LLM_PROVIDER"] = settings.llm_provider
+    env["AGENTD_LLM_MODEL"] = settings.llm_model
 
     log_handle = settings.daemon_log_file.open("a", encoding="utf-8")
     creationflags = 0

@@ -10,7 +10,9 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from pydantic import BaseModel
 
 from agentd import __version__
+from agentd.db.models import AgentModel
 from agentd.db.repository import AgentdRepository, AmbiguousTaskPrefixError
+from agentd.schemas.agent import AgentStatus, AgentTreeNode, TaskTreeResponse
 from agentd.schemas.event import EventResponse
 from agentd.schemas.task import TaskCreate, TaskResponse
 
@@ -44,7 +46,12 @@ async def health_check() -> HealthResponse:
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 async def submit_task(payload: TaskCreate, request: Request) -> TaskResponse:
     runtime = _get_runtime(request)
-    budget = payload.token_budget or runtime.settings.default_task_token_budget
+    default_budget = (
+        max(runtime.settings.default_task_token_budget, 100000)
+        if runtime.settings.llm_provider == "antigravity"
+        else runtime.settings.default_task_token_budget
+    )
+    budget = payload.token_budget or default_budget
     async with runtime.db.session() as session:
         repo = AgentdRepository(session)
         task = await repo.create_task(goal=payload.goal, token_budget=budget)
@@ -88,6 +95,8 @@ async def get_task_logs(
     request: Request,
     after_id: int = Query(default=0, ge=0),
     limit: int = Query(default=500, ge=1, le=2000),
+    run_id: str | None = Query(default=None),
+    event_type: str | None = Query(default=None),
 ) -> TaskLogsResponse:
     runtime = _get_runtime(request)
     async with runtime.db.session() as session:
@@ -102,11 +111,92 @@ async def get_task_logs(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Task '{task_id}' not found.",
             )
-        events = await repo.list_events(task_id=task.id, after_id=after_id, limit=limit)
+        events = await repo.list_events(
+            task_id=task.id,
+            after_id=after_id,
+            limit=limit,
+            run_id_prefix=run_id,
+            event_type=event_type,
+        )
 
     return TaskLogsResponse(
         task=TaskResponse.model_validate(task),
         events=[EventResponse.model_validate(e) for e in events],
+    )
+
+
+@router.get("/runs/{run_id}/events", response_model=list[EventResponse])
+async def get_run_events(
+    run_id: str,
+    request: Request,
+    after_id: int = Query(default=0, ge=0),
+    limit: int = Query(default=500, ge=1, le=2000),
+) -> list[EventResponse]:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        events = await AgentdRepository(session).list_events_by_run(
+            run_id=run_id,
+            after_id=after_id,
+            limit=limit,
+        )
+    return [EventResponse.model_validate(e) for e in events]
+
+
+def _build_agent_tree(agents: list[AgentModel]) -> tuple[list[AgentTreeNode], int]:
+    nodes_by_id: dict[str, AgentTreeNode] = {}
+    max_depth = 0
+    for ag in agents:
+        max_depth = max(max_depth, ag.depth)
+        res_data = ag.result_json or {}
+        summary = res_data.get("summary") if isinstance(res_data, dict) else None
+        artifacts = res_data.get("artifacts", []) if isinstance(res_data, dict) else []
+        nodes_by_id[ag.id] = AgentTreeNode(
+            id=ag.id,
+            role=ag.role,
+            goal=ag.goal or "",
+            depth=ag.depth,
+            status=AgentStatus(ag.status),
+            tokens_used=ag.tokens_used,
+            steps_taken=ag.steps_taken,
+            workspace_path=ag.workspace_path,
+            summary=summary,
+            artifacts=list(artifacts) if isinstance(artifacts, list) else [],
+            children=[],
+        )
+
+    roots: list[AgentTreeNode] = []
+    for ag in agents:
+        node = nodes_by_id[ag.id]
+        if ag.parent_id and ag.parent_id in nodes_by_id:
+            nodes_by_id[ag.parent_id].children.append(node)
+        else:
+            roots.append(node)
+    return roots, max_depth
+
+
+@router.get("/tasks/{task_id}/tree", response_model=TaskTreeResponse)
+async def get_task_tree(task_id: str, request: Request) -> TaskTreeResponse:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        if task is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Task '{task_id}' not found.",
+            )
+        agents = await repo.list_agents_for_task(task.id)
+
+    roots, max_depth = _build_agent_tree(agents)
+    return TaskTreeResponse(
+        task=TaskResponse.model_validate(task),
+        total_agents=len(agents),
+        max_depth_reached=max_depth,
+        roots=roots,
     )
 
 

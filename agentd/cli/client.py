@@ -6,6 +6,7 @@ from typing import Any
 
 import httpx
 
+from agentd.schemas.agent import TaskTreeResponse
 from agentd.schemas.event import EventResponse
 from agentd.schemas.task import TaskResponse
 
@@ -72,15 +73,39 @@ class DaemonHTTPClient:
         task_id: str,
         after_id: int = 0,
         limit: int = 500,
+        run_id: str | None = None,
+        event_type: str | None = None,
     ) -> tuple[TaskResponse, list[EventResponse]]:
+        params: dict[str, Any] = {"after_id": after_id, "limit": limit}
+        if run_id:
+            params["run_id"] = run_id
+        if event_type:
+            params["event_type"] = event_type
         data = self._request(
             "GET",
             f"/tasks/{task_id}/logs",
-            params={"after_id": after_id, "limit": limit},
+            params=params,
         ).json()
         task = TaskResponse.model_validate(data["task"])
         events = [EventResponse.model_validate(e) for e in data["events"]]
         return task, events
+
+    def get_run_events(
+        self,
+        run_id: str,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[EventResponse]:
+        data = self._request(
+            "GET",
+            f"/runs/{run_id}/events",
+            params={"after_id": after_id, "limit": limit},
+        ).json()
+        return [EventResponse.model_validate(e) for e in data]
+
+    def get_task_tree(self, task_id: str) -> TaskTreeResponse:
+        data = self._request("GET", f"/tasks/{task_id}/tree").json()
+        return TaskTreeResponse.model_validate(data)
 
     def shutdown(self) -> dict[str, Any]:
         return dict(self._request("POST", "/admin/shutdown").json())

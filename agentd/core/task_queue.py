@@ -43,12 +43,12 @@ class TaskWorker:
             self._stop_event.clear()
             self._runner_task = asyncio.create_task(self._run_loop(), name="agentd-task-worker")
 
-    async def stop(self, timeout: float = 5.0) -> None:
+    async def stop(self, drain_seconds: float = 0.15) -> None:
         self._stop_event.set()
         self._wake_event.set()
         if self._runner_task is not None:
             try:
-                await asyncio.wait_for(self._runner_task, timeout=timeout)
+                await asyncio.wait_for(self._runner_task, timeout=drain_seconds)
             except TimeoutError:
                 self._runner_task.cancel()
                 try:

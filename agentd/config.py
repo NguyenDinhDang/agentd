@@ -55,14 +55,17 @@ class Settings(BaseSettings):
     max_depth: int = Field(default=2, ge=0, le=5)
     max_children: int = Field(default=4, ge=1, le=20)
     max_total_agents: int = Field(default=10, ge=1, le=50)
-    default_task_token_budget: int = Field(default=8000, ge=100, le=500000)
+    default_task_token_budget: int = Field(default=8000, ge=100, le=2000000)
     default_agent_max_steps: int = Field(default=8, ge=1, le=20)
-    default_agent_timeout_seconds: float = Field(default=60.0, gt=0.0, le=600.0)
+    default_agent_timeout_seconds: float = Field(default=180.0, gt=0.0, le=600.0)
     worker_poll_interval_seconds: float = Field(default=0.25, gt=0.01, le=10.0)
 
     # LLM configuration (secrets strictly from env via SecretStr)
-    llm_provider: Literal["mock", "openai"] = "mock"
-    llm_model: str = "gpt-4o-mini"
+    llm_provider: Literal["mock", "openai", "antigravity"] = "mock"
+    llm_model: str = "gemini-3.8-flash-low"
+    agy_binary: str = "agy"
+    agy_effort: Literal["low", "medium", "high"] = "low"
+    agy_turn_timeout_seconds: int = Field(default=90, ge=5, le=300)
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: SecretStr | None = None
     llm_max_calls_per_run: int = Field(default=20, ge=1, le=20)

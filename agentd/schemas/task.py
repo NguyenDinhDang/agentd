@@ -22,7 +22,7 @@ class TaskCreate(BaseModel):
     token_budget: int | None = Field(
         default=None,
         ge=100,
-        le=500000,
+        le=2000000,
         description="Optional token budget override for this task",
     )
 
@@ -36,6 +36,7 @@ class TaskResponse(BaseModel):
     status: TaskStatus
     token_budget: int
     total_tokens: int
+    resume_count: int = 0
     result_summary: str | None = None
     error_message: str | None = None
     created_at: datetime
