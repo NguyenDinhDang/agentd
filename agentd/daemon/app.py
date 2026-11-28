@@ -10,7 +10,9 @@ from fastapi import FastAPI
 
 from agentd import __version__
 from agentd.config import RolesRegistry, Settings, get_settings, load_roles_registry
+from agentd.core.browser_tester import BrowserTester
 from agentd.core.llm_client import LLMClient, build_llm_client
+from agentd.core.sandbox import SandboxRunner
 from agentd.core.task_queue import TaskWorker
 from agentd.daemon.routes import router
 from agentd.db.repository import AgentdRepository
@@ -30,6 +32,8 @@ class DaemonRuntime:
 def create_app(
     settings: Settings | None = None,
     llm_client: LLMClient | None = None,
+    sandbox_runner: SandboxRunner | None = None,
+    browser_tester: BrowserTester | None = None,
     start_worker: bool = True,
 ) -> FastAPI:
     cfg = settings or get_settings()
@@ -41,6 +45,8 @@ def create_app(
         roles_registry=roles_registry,
         llm_client=resolved_llm,
         settings=cfg,
+        sandbox_runner=sandbox_runner,
+        browser_tester=browser_tester,
     )
 
     @asynccontextmanager

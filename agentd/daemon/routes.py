@@ -14,7 +14,7 @@ from agentd.db.models import AgentModel
 from agentd.db.repository import AgentdRepository, AmbiguousTaskPrefixError
 from agentd.schemas.agent import AgentStatus, AgentTreeNode, TaskTreeResponse
 from agentd.schemas.event import EventResponse
-from agentd.schemas.task import TaskCreate, TaskResponse
+from agentd.schemas.task import ApprovalResponse, TaskCreate, TaskResponse
 
 if TYPE_CHECKING:
     from agentd.daemon.app import DaemonRuntime
@@ -47,7 +47,7 @@ async def health_check() -> HealthResponse:
 async def submit_task(payload: TaskCreate, request: Request) -> TaskResponse:
     runtime = _get_runtime(request)
     default_budget = (
-        max(runtime.settings.default_task_token_budget, 100000)
+        max(runtime.settings.default_task_token_budget, 150000)
         if runtime.settings.llm_provider == "antigravity"
         else runtime.settings.default_task_token_budget
     )
@@ -206,3 +206,72 @@ async def shutdown_daemon(request: Request) -> dict[str, str]:
     if runtime.shutdown_callback is not None:
         asyncio.get_running_loop().call_later(0.05, runtime.shutdown_callback)
     return {"status": "shutting_down"}
+
+
+class KillTaskRequest(BaseModel):
+    reason: str = "Killed by operator via CLI"
+
+
+@router.get("/tasks/{task_id}/approvals", response_model=list[ApprovalResponse])
+async def list_task_approvals(task_id: str, request: Request) -> list[ApprovalResponse]:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+        approvals = await repo.list_approvals_for_task(task.id)
+    return [ApprovalResponse.model_validate(a) for a in approvals]
+
+
+@router.post("/tasks/{task_id}/approve", response_model=TaskResponse)
+async def approve_task(task_id: str, request: Request) -> TaskResponse:
+    runtime = _get_runtime(request)
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+
+        is_live = runtime.worker.is_task_live(task.id)
+        try:
+            updated_task, _ = await repo.approve_task_requests(
+                task_id=task.id,
+                requeue_if_idle=not is_live,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if is_live:
+        runtime.worker.notify_task_approved(updated_task.id)
+    else:
+        runtime.worker.notify()
+    return TaskResponse.model_validate(updated_task)
+
+
+@router.post("/tasks/{task_id}/kill", response_model=TaskResponse)
+async def kill_task(
+    task_id: str,
+    request: Request,
+    payload: KillTaskRequest | None = None,
+) -> TaskResponse:
+    runtime = _get_runtime(request)
+    reason = payload.reason if payload is not None else "Killed by operator via CLI"
+    async with runtime.db.session() as session:
+        repo = AgentdRepository(session)
+        try:
+            task = await repo.resolve_task(task_id)
+        except AmbiguousTaskPrefixError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if task is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Task '{task_id}' not found.")
+        killed = await repo.kill_task(task_id=task.id, reason=reason)
+
+    await runtime.worker.kill_active_task(killed.id, reason=reason)
+    return TaskResponse.model_validate(killed)
