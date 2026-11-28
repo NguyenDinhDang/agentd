@@ -56,7 +56,7 @@ class Settings(BaseSettings):
     max_children: int = Field(default=4, ge=1, le=20)
     max_total_agents: int = Field(default=10, ge=1, le=50)
     default_task_token_budget: int = Field(default=8000, ge=100, le=2000000)
-    default_agent_max_steps: int = Field(default=8, ge=1, le=20)
+    default_agent_max_steps: int = Field(default=10, ge=1, le=20)
     default_agent_timeout_seconds: float = Field(default=180.0, gt=0.0, le=600.0)
     worker_poll_interval_seconds: float = Field(default=0.25, gt=0.01, le=10.0)
 
@@ -69,6 +69,16 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.openai.com/v1"
     llm_api_key: SecretStr | None = None
     llm_max_calls_per_run: int = Field(default=20, ge=1, le=20)
+
+    # G4: Sandbox, Approval & Browser QA settings
+    approval_timeout_seconds: float = Field(default=1800.0, gt=0.1, le=86400.0)
+    docker_image: str = "alpine:3.20"
+    sandbox_timeout_seconds: float = Field(default=30.0, gt=0.5, le=300.0)
+    coccoc_path: str | None = None
+    browser_headless: bool = False
+    browser_slow_mo_ms: int = Field(default=450, ge=0, le=5000)
+    browser_hold_open_seconds: float = Field(default=6.0, ge=0.0, le=30.0)
+    max_task_resumes: int = Field(default=3, ge=1, le=20)
 
     @property
     def resolved_db_url(self) -> str:

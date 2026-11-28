@@ -8,10 +8,10 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from agentd.db.models import AgentModel, EventModel, TaskModel, utc_now
+from agentd.db.models import AgentModel, ApprovalModel, EventModel, TaskModel, utc_now
 from agentd.schemas.agent import AgentMessage, AgentResult, AgentStatus
 from agentd.schemas.event import EventType
-from agentd.schemas.task import TaskStatus
+from agentd.schemas.task import ApprovalStatus, TaskStatus
 
 
 class AmbiguousTaskPrefixError(ValueError):
@@ -100,8 +100,8 @@ class AgentdRepository:
         await self.session.refresh(task)
         return task
 
-    async def recover_interrupted_tasks(self) -> list[TaskModel]:
-        """Finds tasks left in `running` state after an unclean daemon stop and re-queues them."""
+    async def recover_interrupted_tasks(self, max_resumes: int = 3) -> list[TaskModel]:
+        """Finds tasks left in `running` state after an unclean daemon stop and re-queues or aborts them."""
         stmt = (
             select(TaskModel)
             .where(TaskModel.status == TaskStatus.RUNNING.value)
@@ -112,7 +112,31 @@ class AgentdRepository:
             return []
 
         now = utc_now()
+        requeued: list[TaskModel] = []
         for task in interrupted:
+            if task.resume_count >= max_resumes:
+                reason = (
+                    f"Task aborted: exceeded max_task_resumes={max_resumes} "
+                    "across daemon restarts (crash-loop protection)."
+                )
+                task.status = TaskStatus.FAILED.value
+                task.error_message = reason
+                task.completed_at = now
+                task.updated_at = now
+                await self.cancel_active_agents_for_task(task.id, reason=reason)
+                await self.record_event(
+                    task_id=task.id,
+                    run_id=task.run_id,
+                    event_type=EventType.ERROR,
+                    payload={
+                        "action": "crash_loop_aborted",
+                        "resume_count": task.resume_count,
+                        "max_resumes": max_resumes,
+                        "error": reason,
+                    },
+                )
+                continue
+
             previous_run_id = task.run_id
             new_run_id = str(uuid.uuid4())
             task.run_id = new_run_id
@@ -132,10 +156,11 @@ class AgentdRepository:
                     "token_budget": task.token_budget,
                 },
             )
+            requeued.append(task)
         await self.session.commit()
-        for task in interrupted:
+        for task in requeued:
             await self.session.refresh(task)
-        return interrupted
+        return requeued
 
     async def complete_task(self, task_id: str, summary: str, total_tokens: int) -> TaskModel:
         task = await self.session.get(TaskModel, task_id)
@@ -447,3 +472,166 @@ class AgentdRepository:
             .limit(limit)
         )
         return list((await self.session.scalars(stmt)).all())
+
+    async def create_approval_request(
+        self,
+        task_id: str,
+        run_id: str,
+        agent_id: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        reason: str,
+    ) -> ApprovalModel:
+        task = await self.session.get(TaskModel, task_id)
+        if task is None:
+            raise ValueError(f"Task '{task_id}' not found")
+
+        now = utc_now()
+        approval = ApprovalModel(
+            id=str(uuid.uuid4()),
+            task_id=task_id,
+            run_id=run_id,
+            agent_id=agent_id,
+            tool_name=tool_name,
+            arguments=arguments,
+            reason=reason,
+            status=ApprovalStatus.PENDING.value,
+            created_at=now,
+        )
+        self.session.add(approval)
+        task.status = TaskStatus.WAITING_APPROVAL.value
+        task.updated_at = now
+        await self.session.flush()
+        await self.record_event(
+            task_id=task_id,
+            run_id=run_id,
+            agent_id=agent_id,
+            event_type=EventType.APPROVAL_REQUESTED,
+            payload={
+                "approval_id": approval.id,
+                "tool_name": tool_name,
+                "arguments": arguments,
+                "reason": reason,
+                "status": TaskStatus.WAITING_APPROVAL.value,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(approval)
+        return approval
+
+    async def find_reusable_approval(
+        self,
+        task_id: str,
+        agent_id: str,
+        tool_name: str,
+    ) -> ApprovalModel | None:
+        stmt = (
+            select(ApprovalModel)
+            .where(
+                ApprovalModel.task_id == task_id,
+                ApprovalModel.agent_id == agent_id,
+                ApprovalModel.tool_name == tool_name,
+                ApprovalModel.status == ApprovalStatus.APPROVED.value,
+            )
+            .order_by(ApprovalModel.created_at.desc())
+            .limit(1)
+        )
+        return (await self.session.scalars(stmt)).first()
+
+    async def list_approvals_for_task(self, task_id: str) -> list[ApprovalModel]:
+        stmt = (
+            select(ApprovalModel)
+            .where(ApprovalModel.task_id == task_id)
+            .order_by(ApprovalModel.created_at.asc())
+        )
+        return list((await self.session.scalars(stmt)).all())
+
+    async def approve_task_requests(
+        self,
+        task_id: str,
+        requeue_if_idle: bool = False,
+    ) -> tuple[TaskModel, list[ApprovalModel]]:
+        task = await self.session.get(TaskModel, task_id)
+        if task is None:
+            raise ValueError(f"Task '{task_id}' not found")
+
+        stmt = (
+            select(ApprovalModel)
+            .where(
+                ApprovalModel.task_id == task_id,
+                ApprovalModel.status == ApprovalStatus.PENDING.value,
+            )
+            .order_by(ApprovalModel.created_at.asc())
+        )
+        pending = list((await self.session.scalars(stmt)).all())
+        if not pending and task.status != TaskStatus.WAITING_APPROVAL.value:
+            raise ValueError(f"Task '{task_id}' is not waiting for approval (status={task.status}).")
+
+        now = utc_now()
+        for item in pending:
+            item.status = ApprovalStatus.APPROVED.value
+            item.decided_at = now
+            await self.record_event(
+                task_id=task.id,
+                run_id=task.run_id,
+                agent_id=item.agent_id,
+                event_type=EventType.APPROVAL_GRANTED,
+                payload={
+                    "approval_id": item.id,
+                    "tool_name": item.tool_name,
+                },
+            )
+
+        task.status = TaskStatus.QUEUED.value if requeue_if_idle else TaskStatus.RUNNING.value
+        task.updated_at = now
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=EventType.TASK_STATUS,
+            payload={"status": task.status, "approved_count": len(pending)},
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task, pending
+
+    async def kill_task(self, task_id: str, reason: str = "Killed by operator via CLI") -> TaskModel:
+        task = await self.session.get(TaskModel, task_id)
+        if task is None:
+            raise ValueError(f"Task '{task_id}' not found")
+
+        if task.status in (
+            TaskStatus.COMPLETED.value,
+            TaskStatus.FAILED.value,
+            TaskStatus.CANCELLED.value,
+        ):
+            return task
+
+        now = utc_now()
+        task.status = TaskStatus.CANCELLED.value
+        task.error_message = reason
+        task.completed_at = now
+        task.updated_at = now
+
+        # Cancel any pending approval rows
+        pending_stmt = select(ApprovalModel).where(
+            ApprovalModel.task_id == task_id,
+            ApprovalModel.status == ApprovalStatus.PENDING.value,
+        )
+        for appr in (await self.session.scalars(pending_stmt)).all():
+            appr.status = ApprovalStatus.CANCELLED.value
+            appr.decided_at = now
+
+        await self.cancel_active_agents_for_task(task_id=task_id, reason=reason)
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=EventType.TASK_KILLED,
+            payload={
+                "status": TaskStatus.CANCELLED.value,
+                "reason": reason,
+                "total_tokens": task.total_tokens,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task

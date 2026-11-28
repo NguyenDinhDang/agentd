@@ -40,6 +40,8 @@ def start_daemon_process(settings: Settings, foreground: bool = False) -> tuple[
     env["AGENTD_DATA_DIR"] = str(settings.data_dir.resolve())
     env["AGENTD_LLM_PROVIDER"] = settings.llm_provider
     env["AGENTD_LLM_MODEL"] = settings.llm_model
+    env["AGENTD_BROWSER_HEADLESS"] = str(settings.browser_headless).lower()
+    env["AGENTD_BROWSER_HOLD_OPEN_SECONDS"] = str(settings.browser_hold_open_seconds)
 
     log_handle = settings.daemon_log_file.open("a", encoding="utf-8")
     creationflags = 0

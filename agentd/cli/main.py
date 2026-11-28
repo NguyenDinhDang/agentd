@@ -22,7 +22,7 @@ from agentd.schemas.task import TaskStatus
 
 app = typer.Typer(
     name="agents",
-    help="Client CLI for submitting, inspecting, and controlling agentd tasks.",
+    help="Client CLI for submitting, inspecting, approving, and controlling agentd tasks.",
     no_args_is_help=True,
 )
 console = Console()
@@ -49,9 +49,20 @@ EVENT_COLORS: dict[str, str] = {
     "tool_call": "yellow",
     "checkpoint": "dim cyan",
     "recovery": "bold magenta",
+    "approval_requested": "bold magenta",
+    "approval_granted": "bold green",
+    "task_killed": "bold red",
     "budget_exceeded": "bold red",
     "error": "red",
     "system": "white",
+}
+
+AGENT_STATUS_COLORS: dict[str, str] = {
+    "initializing": "cyan",
+    "active": "yellow",
+    "completed": "green",
+    "failed": "red",
+    "cancelled": "dim",
 }
 
 
@@ -70,8 +81,8 @@ def _render_event_line(ev: EventResponse) -> str:
     run_tag = f"run={ev.run_id[:8]}"
     details = json.dumps(ev.payload, ensure_ascii=False)
     return (
-        f"[dim]{ts}[/dim] #{ev.id:03d} [{color}]{ev.event_type.value:<15}[/{color}] "
-        f"[dim]({run_tag}{agent_tag})[/dim] {details}"
+        f"[dim]{ts}[/dim] #{ev.id:03d} [{color}]{ev.event_type.value:<18}[/{color}] "
+        f"[dim]({run_tag}{agent_tag})[/dim] {escape(details)}"
     )
 
 
@@ -123,7 +134,7 @@ def submit_cmd(
             f"[bold]Run ID:[/bold]  {task.run_id}\n"
             f"[bold]Status:[/bold]  [cyan]{task.status.value}[/cyan]\n"
             f"[bold]Budget:[/bold]  {task.token_budget} tokens\n"
-            f"[bold]Goal:[/bold]    {task.goal}",
+            f"[bold]Goal:[/bold]    {escape(task.goal)}",
             title="Task Submitted",
             border_style="green",
         )
@@ -163,14 +174,14 @@ def ls_cmd(
                 if len(t.result_summary) <= 56
                 else t.result_summary[:53] + "..."
             )
-            subtext = f"\n[dim]-> {summary_short}[/dim]"
+            subtext = f"\n[dim]-> {escape(summary_short)}[/dim]"
         elif t.error_message:
             err_short = (
                 t.error_message
                 if len(t.error_message) <= 56
                 else t.error_message[:53] + "..."
             )
-            subtext = f"\n[red]-> {err_short}[/red]"
+            subtext = f"\n[red]-> {escape(err_short)}[/red]"
 
         status_cell = f"[{color}]{t.status.value}[/{color}]"
         if t.resume_count > 0:
@@ -181,19 +192,10 @@ def ls_cmd(
             status_cell,
             f"{t.total_tokens}/{t.token_budget}",
             t.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-            f"{goal_short}{subtext}",
+            f"{escape(goal_short)}{subtext}",
         )
 
     console.print(table)
-
-
-AGENT_STATUS_COLORS: dict[str, str] = {
-    "initializing": "cyan",
-    "active": "yellow",
-    "completed": "green",
-    "failed": "red",
-    "cancelled": "dim",
-}
 
 
 def _populate_rich_tree(branch: Tree, node: AgentTreeNode) -> None:
@@ -262,7 +264,7 @@ def logs_cmd(
         None,
         "--type",
         "-t",
-        help="Filter events by event_type (e.g. llm_call, tool_call, recovery, checkpoint).",
+        help="Filter events by event_type (e.g. llm_call, tool_call, recovery, approval_requested).",
     ),
     timeout: float = typer.Option(
         30.0,
@@ -278,6 +280,7 @@ def logs_cmd(
     deadline = time.monotonic() + timeout
     max_polls = max(1, int(timeout / 0.25) + 5)
     printed_header = False
+    notified_approval = False
 
     try:
         for _ in range(max_polls):
@@ -298,11 +301,20 @@ def logs_cmd(
                 console.print(_render_event_line(ev))
                 after_id = max(after_id, ev.id)
 
+            if task.status == TaskStatus.WAITING_APPROVAL and not notified_approval:
+                console.print(
+                    f"[bold magenta][WAITING APPROVAL][/bold magenta] "
+                    f"Run `agents approve {task.id[:8]}` to authorize or `agents kill {task.id[:8]}` to cancel."
+                )
+                notified_approval = True
+            elif task.status != TaskStatus.WAITING_APPROVAL:
+                notified_approval = False
+
             if not follow or task.status in TERMINAL_TASK_STATUSES:
                 if task.result_summary:
-                    console.print(f"[green][RESULT][/green] {task.result_summary}")
+                    console.print(f"[green][RESULT][/green] {escape(task.result_summary)}")
                 elif task.error_message:
-                    console.print(f"[red][FAILED][/red] {task.error_message}")
+                    console.print(f"[red][FAILED][/red] {escape(task.error_message)}")
                 return
 
             if time.monotonic() >= deadline:
@@ -313,6 +325,61 @@ def logs_cmd(
     except DaemonClientError as exc:
         console.print(f"[red][ERROR][/red] {exc}")
         raise typer.Exit(code=1) from exc
+
+
+@app.command("approve")
+def approve_cmd(
+    task_id: str = typer.Argument(..., help="Full task UUID or unique short prefix to approve."),
+) -> None:
+    """Approve pending gated action(s) (`waiting_approval`) for a task."""
+    client = _client_factory()
+    try:
+        approvals = client.list_approvals(task_id=task_id)
+        pending = [a for a in approvals if a.status.value == "pending"]
+        task = client.approve_task(task_id=task_id)
+    except DaemonClientError as exc:
+        console.print(f"[red][ERROR][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    tools_summary = ", ".join(f"{a.tool_name} ({a.reason[:80]})" for a in pending) or "resumed"
+    console.print(
+        Panel.fit(
+            f"[bold]Task ID:[/bold]  {task.id}\n"
+            f"[bold]Status:[/bold]   [green]{task.status.value}[/green]\n"
+            f"[bold]Approved:[/bold] {escape(tools_summary)}",
+            title="Approval Granted",
+            border_style="green",
+        )
+    )
+
+
+@app.command("kill")
+def kill_cmd(
+    task_id: str = typer.Argument(..., help="Full task UUID or unique short prefix to kill."),
+    reason: str = typer.Option(
+        "Killed by operator via CLI",
+        "--reason",
+        "-m",
+        help="Cancellation reason recorded in event log.",
+    ),
+) -> None:
+    """Immediately cancel a task, its entire sub-agent tree, and any active sandboxes/browsers."""
+    client = _client_factory()
+    try:
+        task = client.kill_task(task_id=task_id, reason=reason)
+    except DaemonClientError as exc:
+        console.print(f"[red][ERROR][/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        Panel.fit(
+            f"[bold]Task ID:[/bold] {task.id}\n"
+            f"[bold]Status:[/bold]  [red]{task.status.value}[/red]\n"
+            f"[bold]Reason:[/bold]  {escape(reason)}",
+            title="Task Killed",
+            border_style="red",
+        )
+    )
 
 
 if __name__ == "__main__":

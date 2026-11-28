@@ -1,18 +1,22 @@
-"""Bounded multi-agent execution loop with durable SQLite message checkpointing and resume."""
+"""Bounded multi-agent execution loop with durable checkpoints, approval support, and kill switch."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from agentd.config import RolesRegistry, Settings
+from agentd.core.browser_tester import BrowserTester
 from agentd.core.llm_client import FINAL_PREFIX, LLMClient
+from agentd.core.sandbox import SandboxRunner
 from agentd.core.tree_runtime import (
     AgentLoopError,
     AgentTimeoutError,
     BudgetExceededError,
     MaxStepsExceededError,
+    TaskKilledError,
     TaskTreeCoordinator,
 )
 from agentd.db.models import AgentModel, TaskModel
@@ -30,11 +34,17 @@ class SingleAgentRunner:
         roles_registry: RolesRegistry,
         llm_client: LLMClient,
         settings: Settings,
+        sandbox_runner: SandboxRunner | None = None,
+        browser_tester: BrowserTester | None = None,
+        on_coordinator_ready: Callable[[TaskTreeCoordinator], None] | None = None,
     ) -> None:
         self.db = db
         self.roles_registry = roles_registry
         self.llm_client = llm_client
         self.settings = settings
+        self.sandbox_runner = sandbox_runner
+        self.browser_tester = browser_tester
+        self.on_coordinator_ready = on_coordinator_ready
 
     async def run_supervisor(self, task: TaskModel) -> AgentResult:
         coordinator = TaskTreeCoordinator(
@@ -43,7 +53,12 @@ class SingleAgentRunner:
             roles_registry=self.roles_registry,
             settings=self.settings,
             agent_coro_factory=lambda child: self._run_subagent_safe(child, coordinator),
+            sandbox_runner=self.sandbox_runner,
+            browser_tester=self.browser_tester,
         )
+        if self.on_coordinator_ready is not None:
+            self.on_coordinator_ready(coordinator)
+
         root_agent = await coordinator.initialize_or_resume_root(role="supervisor")
         if root_agent.status == AgentStatus.COMPLETED.value and root_agent.result_json is not None:
             return AgentResult.model_validate(root_agent.result_json)
@@ -55,10 +70,11 @@ class SingleAgentRunner:
         daemon_interrupted = False
         try:
             result = await self._execute_agent_loop(root_agent, coordinator)
-            if coordinator.abort_error is not None:
-                raise coordinator.abort_error
+            coordinator._raise_if_halted()  # noqa: SLF001
             return result
         except asyncio.CancelledError:
+            if coordinator.killed_error is not None:
+                raise coordinator.killed_error from None
             if coordinator.abort_error is not None:
                 await self._mark_agent_status(
                     root_agent.id,
@@ -81,24 +97,23 @@ class SingleAgentRunner:
         agent: AgentModel,
         coordinator: TaskTreeCoordinator,
     ) -> AgentResult:
-        """Runs a spawned or resumed sub-agent; preserves state if interrupted by daemon shutdown."""
         try:
             return await self._execute_agent_loop(agent, coordinator)
-        except BudgetExceededError:
+        except (BudgetExceededError, TaskKilledError):
             raise
         except asyncio.CancelledError:
-            if coordinator.abort_error is not None:
+            if coordinator.abort_error is not None or coordinator.killed_error is not None:
+                reason = str(coordinator.killed_error or coordinator.abort_error)
                 await self._mark_agent_status(
                     agent.id,
                     AgentStatus.CANCELLED,
-                    "Cancelled because task agent tree was halted.",
+                    reason,
                     agent.tokens_used,
                     agent.steps_taken,
                 )
             raise
         except AgentLoopError as exc:
-            if coordinator.abort_error is not None:
-                raise coordinator.abort_error from exc
+            coordinator._raise_if_halted()  # noqa: SLF001
             return AgentResult(
                 status="failed",
                 summary=str(exc),
@@ -134,21 +149,20 @@ class SingleAgentRunner:
         agent_tokens = agent.tokens_used
 
         try:
-            async with asyncio.timeout(timeout_seconds):
-                # Replay any pending tool calls from an interrupted step before advancing
-                pending_final = await self._replay_incomplete_step_if_needed(
-                    agent=agent,
-                    coordinator=coordinator,
-                    messages=messages,
-                    steps_completed=steps_completed,
-                    agent_tokens=agent_tokens,
-                )
-                if pending_final is not None:
-                    return pending_final
+            pending_final = await self._replay_incomplete_step_if_needed(
+                agent=agent,
+                coordinator=coordinator,
+                messages=messages,
+                steps_completed=steps_completed,
+                agent_tokens=agent_tokens,
+            )
+            if pending_final is not None:
+                return pending_final
 
-                for step in range(steps_completed + 1, max_steps + 1):
-                    await coordinator.check_pre_step_budget(step)
+            for step in range(steps_completed + 1, max_steps + 1):
+                await coordinator.check_pre_step_budget(step)
 
+                async with asyncio.timeout(timeout_seconds):
                     llm_resp = await self.llm_client.generate(
                         messages=messages,
                         step=step,
@@ -157,66 +171,69 @@ class SingleAgentRunner:
                         depth=agent.depth,
                         tools_enabled=can_spawn_more,
                     )
-                    steps_completed = step
-                    agent_tokens = await coordinator.record_step_and_enforce_budget(
-                        agent_id=agent.id,
-                        step=step,
-                        max_steps=max_steps,
-                        llm_resp=llm_resp,
-                    )
 
-                    messages.append(
-                        AgentMessage(
-                            role="assistant",
-                            content=llm_resp.content,
-                            step=step,
-                            tool_calls=llm_resp.tool_calls,
-                        )
-                    )
-                    await coordinator.save_checkpoint(
-                        agent.id,
-                        messages,
-                        step_number=step,
-                        emit_event=True,
-                    )
-
-                    if llm_resp.tool_calls:
-                        await self._execute_and_checkpoint_tools(
-                            agent=agent,
-                            coordinator=coordinator,
-                            messages=messages,
-                            tool_calls=llm_resp.tool_calls,
-                            step=step,
-                        )
-                        continue
-
-                    if llm_resp.is_final:
-                        return await self._finalize_completed_agent(
-                            agent=agent,
-                            raw_content=llm_resp.content,
-                            agent_tokens=agent_tokens,
-                            steps_completed=steps_completed,
-                        )
-
-                    messages.append(
-                        AgentMessage(
-                            role="user",
-                            content="Continue reasoning and provide FINAL_ANSWER: when complete.",
-                            step=step,
-                        )
-                    )
-                    await coordinator.save_checkpoint(
-                        agent.id,
-                        messages,
-                        step_number=step,
-                        emit_event=False,
-                    )
-
-                raise MaxStepsExceededError(
-                    f"Agent '{role_spec.name}' reached max_steps={max_steps} without finalizing."
+                steps_completed = step
+                agent_tokens = await coordinator.record_step_and_enforce_budget(
+                    agent_id=agent.id,
+                    step=step,
+                    max_steps=max_steps,
+                    llm_resp=llm_resp,
                 )
 
+                messages.append(
+                    AgentMessage(
+                        role="assistant",
+                        content=llm_resp.content,
+                        step=step,
+                        tool_calls=llm_resp.tool_calls,
+                    )
+                )
+                await coordinator.save_checkpoint(
+                    agent.id,
+                    messages,
+                    step_number=step,
+                    emit_event=True,
+                )
+
+                if llm_resp.tool_calls:
+                    await self._execute_and_checkpoint_tools(
+                        agent=agent,
+                        coordinator=coordinator,
+                        messages=messages,
+                        tool_calls=llm_resp.tool_calls,
+                        step=step,
+                    )
+                    continue
+
+                if llm_resp.is_final:
+                    return await self._finalize_completed_agent(
+                        agent=agent,
+                        raw_content=llm_resp.content,
+                        agent_tokens=agent_tokens,
+                        steps_completed=steps_completed,
+                    )
+
+                messages.append(
+                    AgentMessage(
+                        role="user",
+                        content="Continue reasoning and provide FINAL_ANSWER: when complete.",
+                        step=step,
+                    )
+                )
+                await coordinator.save_checkpoint(
+                    agent.id,
+                    messages,
+                    step_number=step,
+                    emit_event=False,
+                )
+
+            raise MaxStepsExceededError(
+                f"Agent '{role_spec.name}' reached max_steps={max_steps} without finalizing."
+            )
+
         except TimeoutError as exc:
+            if coordinator.killed_error is not None:
+                raise coordinator.killed_error from exc
             if coordinator.abort_error is not None:
                 await self._mark_agent_status(
                     agent.id,
@@ -235,6 +252,8 @@ class SingleAgentRunner:
                 steps_completed,
             )
             raise AgentTimeoutError(err_msg) from exc
+        except TaskKilledError:
+            raise
         except asyncio.CancelledError:
             raise
         except AgentLoopError as exc:

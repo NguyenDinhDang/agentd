@@ -8,7 +8,7 @@ import httpx
 
 from agentd.schemas.agent import TaskTreeResponse
 from agentd.schemas.event import EventResponse
-from agentd.schemas.task import TaskResponse
+from agentd.schemas.task import ApprovalResponse, TaskResponse
 
 
 class DaemonClientError(RuntimeError):
@@ -106,6 +106,18 @@ class DaemonHTTPClient:
     def get_task_tree(self, task_id: str) -> TaskTreeResponse:
         data = self._request("GET", f"/tasks/{task_id}/tree").json()
         return TaskTreeResponse.model_validate(data)
+
+    def list_approvals(self, task_id: str) -> list[ApprovalResponse]:
+        data = self._request("GET", f"/tasks/{task_id}/approvals").json()
+        return [ApprovalResponse.model_validate(item) for item in data]
+
+    def approve_task(self, task_id: str) -> TaskResponse:
+        data = self._request("POST", f"/tasks/{task_id}/approve").json()
+        return TaskResponse.model_validate(data)
+
+    def kill_task(self, task_id: str, reason: str = "Killed by operator via CLI") -> TaskResponse:
+        data = self._request("POST", f"/tasks/{task_id}/kill", json={"reason": reason}).json()
+        return TaskResponse.model_validate(data)
 
     def shutdown(self) -> dict[str, Any]:
         return dict(self._request("POST", "/admin/shutdown").json())

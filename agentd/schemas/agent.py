@@ -66,6 +66,20 @@ class WriteWorkspaceFileArgs(BaseModel):
     content: str = Field(..., max_length=200000)
 
 
+class RunShellArgs(BaseModel):
+    """Validated arguments for sandboxed run_shell(command)."""
+
+    command: str = Field(..., min_length=1, max_length=4000)
+
+
+class BrowserTestLoginArgs(BaseModel):
+    """Validated arguments for browser_test_login(html_path, email, password)."""
+
+    html_path: str = Field(..., min_length=1, max_length=1000)
+    email: str = Field(default="admin@example.com", min_length=1, max_length=255)
+    password: str = Field(default="Secret123!", min_length=1, max_length=255)
+
+
 class AgentMessage(BaseModel):
     """Typed message exchanged with LLM or tool execution stages."""
 
