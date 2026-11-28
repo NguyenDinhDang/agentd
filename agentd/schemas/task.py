@@ -36,6 +36,7 @@ class TaskResponse(BaseModel):
     status: TaskStatus
     token_budget: int
     total_tokens: int
+    resume_count: int = 0
     result_summary: str | None = None
     error_message: str | None = None
     created_at: datetime

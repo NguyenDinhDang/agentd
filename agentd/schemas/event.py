@@ -14,6 +14,8 @@ class EventType(StrEnum):
     AGENT_STATUS = "agent_status"
     LLM_CALL = "llm_call"
     TOOL_CALL = "tool_call"
+    CHECKPOINT = "checkpoint"
+    RECOVERY = "recovery"
     BUDGET_EXCEEDED = "budget_exceeded"
     ERROR = "error"
     SYSTEM = "system"

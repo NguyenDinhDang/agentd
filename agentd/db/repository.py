@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agentd.db.models import AgentModel, EventModel, TaskModel, utc_now
-from agentd.schemas.agent import AgentResult, AgentStatus
+from agentd.schemas.agent import AgentMessage, AgentResult, AgentStatus
 from agentd.schemas.event import EventType
 from agentd.schemas.task import TaskStatus
 
@@ -84,17 +84,58 @@ class AgentdRepository:
 
         now = utc_now()
         task.status = TaskStatus.RUNNING.value
-        task.started_at = now
+        if task.started_at is None:
+            task.started_at = now
         task.updated_at = now
         await self.record_event(
             task_id=task.id,
             run_id=task.run_id,
             event_type=EventType.TASK_STATUS,
-            payload={"status": TaskStatus.RUNNING.value},
+            payload={
+                "status": TaskStatus.RUNNING.value,
+                "resume_count": task.resume_count,
+            },
         )
         await self.session.commit()
         await self.session.refresh(task)
         return task
+
+    async def recover_interrupted_tasks(self) -> list[TaskModel]:
+        """Finds tasks left in `running` state after an unclean daemon stop and re-queues them."""
+        stmt = (
+            select(TaskModel)
+            .where(TaskModel.status == TaskStatus.RUNNING.value)
+            .order_by(TaskModel.created_at.asc())
+        )
+        interrupted = list((await self.session.scalars(stmt)).all())
+        if not interrupted:
+            return []
+
+        now = utc_now()
+        for task in interrupted:
+            previous_run_id = task.run_id
+            new_run_id = str(uuid.uuid4())
+            task.run_id = new_run_id
+            task.resume_count += 1
+            task.status = TaskStatus.QUEUED.value
+            task.updated_at = now
+            await self.record_event(
+                task_id=task.id,
+                run_id=new_run_id,
+                event_type=EventType.RECOVERY,
+                payload={
+                    "action": "task_recovered_after_restart",
+                    "previous_run_id": previous_run_id,
+                    "new_run_id": new_run_id,
+                    "resume_count": task.resume_count,
+                    "preserved_tokens": task.total_tokens,
+                    "token_budget": task.token_budget,
+                },
+            )
+        await self.session.commit()
+        for task in interrupted:
+            await self.session.refresh(task)
+        return interrupted
 
     async def complete_task(self, task_id: str, summary: str, total_tokens: int) -> TaskModel:
         task = await self.session.get(TaskModel, task_id)
@@ -322,18 +363,75 @@ class AgentdRepository:
             await self.session.refresh(ev)
         return ev
 
+    async def save_agent_checkpoint(
+        self,
+        agent_id: str,
+        run_id: str,
+        messages: list[AgentMessage],
+        step_number: int,
+        emit_event: bool = False,
+    ) -> AgentModel:
+        agent = await self.session.get(AgentModel, agent_id)
+        if agent is None:
+            raise ValueError(f"Agent '{agent_id}' not found when saving checkpoint")
+        agent.run_id = run_id
+        agent.steps_taken = step_number
+        agent.messages_json = [m.model_dump(mode="json") for m in messages]
+        if emit_event:
+            await self.record_event(
+                task_id=agent.task_id,
+                run_id=run_id,
+                agent_id=agent.id,
+                event_type=EventType.CHECKPOINT,
+                payload={
+                    "step": step_number,
+                    "message_count": len(messages),
+                },
+            )
+        await self.session.commit()
+        await self.session.refresh(agent)
+        return agent
+
+    async def mark_agent_resumed(self, agent_id: str, new_run_id: str) -> AgentModel:
+        agent = await self.session.get(AgentModel, agent_id)
+        if agent is None:
+            raise ValueError(f"Agent '{agent_id}' not found")
+        prev_run = agent.run_id
+        agent.run_id = new_run_id
+        agent.status = AgentStatus.ACTIVE.value
+        agent.finished_at = None
+        await self.record_event(
+            task_id=agent.task_id,
+            run_id=new_run_id,
+            agent_id=agent.id,
+            event_type=EventType.RECOVERY,
+            payload={
+                "action": "agent_resumed_from_checkpoint",
+                "role": agent.role,
+                "depth": agent.depth,
+                "previous_run_id": prev_run,
+                "resumed_at_step": agent.steps_taken,
+                "tokens_used_so_far": agent.tokens_used,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(agent)
+        return agent
+
     async def list_events(
         self,
         task_id: str,
         after_id: int = 0,
         limit: int = 500,
+        run_id_prefix: str | None = None,
+        event_type: str | None = None,
     ) -> list[EventModel]:
-        stmt = (
-            select(EventModel)
-            .where(EventModel.task_id == task_id, EventModel.id > after_id)
-            .order_by(EventModel.id.asc())
-            .limit(limit)
-        )
+        stmt = select(EventModel).where(EventModel.task_id == task_id, EventModel.id > after_id)
+        if run_id_prefix:
+            stmt = stmt.where(EventModel.run_id.startswith(run_id_prefix))
+        if event_type:
+            stmt = stmt.where(EventModel.event_type == event_type)
+        stmt = stmt.order_by(EventModel.id.asc()).limit(limit)
         return list((await self.session.scalars(stmt)).all())
 
     async def list_events_by_run(
@@ -344,7 +442,7 @@ class AgentdRepository:
     ) -> list[EventModel]:
         stmt = (
             select(EventModel)
-            .where(EventModel.run_id == run_id, EventModel.id > after_id)
+            .where(EventModel.run_id.startswith(run_id), EventModel.id > after_id)
             .order_by(EventModel.id.asc())
             .limit(limit)
         )
