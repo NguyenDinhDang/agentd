@@ -1,4 +1,4 @@
-"""Daemon-enforced multi-agent tree coordinator, checkpoint recovery, workspace isolation, and budget guard."""
+"""Daemon-enforced multi-agent tree coordinator, approval gate, kill switch, and sandbox dispatch."""
 
 from __future__ import annotations
 
@@ -12,7 +12,9 @@ from typing import Any
 from pydantic import ValidationError
 
 from agentd.config import RolesRegistry, Settings
+from agentd.core.browser_tester import BrowserTester, CocCocBrowserTester
 from agentd.core.llm_client import LLMResponse
+from agentd.core.sandbox import DockerSandboxRunner, SandboxRunner
 from agentd.db.models import AgentModel, TaskModel
 from agentd.db.repository import AgentdRepository
 from agentd.db.session import DatabaseManager
@@ -20,6 +22,8 @@ from agentd.schemas.agent import (
     AgentMessage,
     AgentResult,
     AgentStatus,
+    BrowserTestLoginArgs,
+    RunShellArgs,
     SpawnAgentArgs,
     SpawnAgentOutput,
     ToolCallRequest,
@@ -29,6 +33,7 @@ from agentd.schemas.agent import (
     WriteWorkspaceFileArgs,
 )
 from agentd.schemas.event import EventType
+from agentd.schemas.task import ApprovalStatus
 
 
 class AgentLoopError(RuntimeError):
@@ -47,6 +52,10 @@ class MaxStepsExceededError(AgentLoopError):
     """Raised when an agent exhausts max_steps without producing a final result."""
 
 
+class TaskKilledError(AgentLoopError):
+    """Raised when the operator invokes the kill switch (`agents kill <id>`)."""
+
+
 AgentCoroFactory = Callable[[AgentModel], Coroutine[Any, Any, AgentResult]]
 
 
@@ -55,7 +64,7 @@ async def _completed_result_coro(result: AgentResult) -> AgentResult:
 
 
 class TaskTreeCoordinator:
-    """Enforces hard daemon limits and coordinates checkpoint recovery across a task's agent tree."""
+    """Enforces hard daemon limits, operator approvals, and kill switch across a task's agent tree."""
 
     def __init__(
         self,
@@ -64,27 +73,61 @@ class TaskTreeCoordinator:
         roles_registry: RolesRegistry,
         settings: Settings,
         agent_coro_factory: AgentCoroFactory,
+        sandbox_runner: SandboxRunner | None = None,
+        browser_tester: BrowserTester | None = None,
     ) -> None:
         self.task = task
         self.db = db
         self.roles_registry = roles_registry
         self.settings = settings
         self._agent_coro_factory = agent_coro_factory
+        self.sandbox_runner: SandboxRunner = sandbox_runner or DockerSandboxRunner(
+            image=settings.docker_image,
+            timeout_seconds=settings.sandbox_timeout_seconds,
+        )
+        self.browser_tester: BrowserTester = browser_tester or CocCocBrowserTester(
+            coccoc_path=settings.coccoc_path,
+            headless=settings.browser_headless,
+            slow_mo_ms=settings.browser_slow_mo_ms,
+            hold_open_seconds=settings.browser_hold_open_seconds,
+        )
 
         self._lock = asyncio.Lock()
         self._agent_tasks: dict[str, asyncio.Task[AgentResult]] = {}
         self._parent_map: dict[str, str | None] = {}
+        self._approval_waiters: dict[str, asyncio.Event] = {}
         self.abort_error: BudgetExceededError | None = None
+        self.killed_error: TaskKilledError | None = None
+
+    def _raise_if_halted(self) -> None:
+        if self.killed_error is not None:
+            raise self.killed_error
+        if self.abort_error is not None:
+            raise self.abort_error
+
+    def notify_approvals_granted(self) -> None:
+        for ev in list(self._approval_waiters.values()):
+            ev.set()
+
+    async def kill_tree(self, reason: str = "Killed by operator") -> None:
+        if self.killed_error is None:
+            self.killed_error = TaskKilledError(reason)
+        for ev in list(self._approval_waiters.values()):
+            ev.set()
+        await self.sandbox_runner.kill_all_for_task(self.task.id)
+        await self.browser_tester.abort_task_browsers(self.task.id)
+        for handle in list(self._agent_tasks.values()):
+            if not handle.done():
+                handle.cancel()
 
     def create_isolated_workspace(self, agent_id: str) -> Path:
-        """Creates an isolated workspace directory `.data/workspaces/<task_id>/<agent_id>/`."""
         ws = (self.settings.data_dir / "workspaces" / self.task.id / agent_id).resolve()
         ws.mkdir(parents=True, exist_ok=True)
         return ws
 
     async def initialize_or_resume_root(self, role: str = "supervisor") -> AgentModel:
-        """Creates a fresh root supervisor or reconstructs an interrupted agent tree from SQLite."""
         async with self._lock:
+            self._raise_if_halted()
             async with self.db.session() as session:
                 repo = AgentdRepository(session)
                 existing_agents = await repo.list_agents_for_task(self.task.id)
@@ -107,7 +150,6 @@ class TaskTreeCoordinator:
                 self._parent_map[agent.id] = None
                 return agent
 
-            # Reconstruct parent map across entire persisted tree
             for ag in existing_agents:
                 self._parent_map[ag.id] = ag.parent_id
                 if ag.workspace_path:
@@ -121,7 +163,6 @@ class TaskTreeCoordinator:
                 if root_agent.status != AgentStatus.COMPLETED.value:
                     root_agent = await repo.mark_agent_resumed(root_agent.id, self.task.run_id)
 
-            # Reattach sub-agents in breadth-first order (completed ones cached, interrupted ones resumed)
             sub_agents = sorted(
                 [ag for ag in existing_agents if ag.id != root_agent.id],
                 key=lambda x: (x.depth, x.created_at),
@@ -178,6 +219,7 @@ class TaskTreeCoordinator:
         emit_event: bool = False,
     ) -> None:
         async with self._lock:
+            self._raise_if_halted()
             async with self.db.session() as session:
                 await AgentdRepository(session).save_agent_checkpoint(
                     agent_id=agent_id,
@@ -189,8 +231,7 @@ class TaskTreeCoordinator:
 
     async def check_pre_step_budget(self, step: int) -> None:
         async with self._lock:
-            if self.abort_error is not None:
-                raise self.abort_error
+            self._raise_if_halted()
             async with self.db.session() as session:
                 current_task = await AgentdRepository(session).resolve_task(self.task.id)
                 if current_task and current_task.total_tokens >= self.task.token_budget:
@@ -213,10 +254,8 @@ class TaskTreeCoordinator:
         max_steps: int,
         llm_resp: LLMResponse,
     ) -> int:
-        """Atomically updates task/agent token counters and aborts the entire tree if over budget."""
         async with self._lock:
-            if self.abort_error is not None:
-                raise self.abort_error
+            self._raise_if_halted()
 
             async with self.db.session() as session:
                 repo = AgentdRepository(session)
@@ -262,11 +301,64 @@ class TaskTreeCoordinator:
 
             return agent_tokens
 
+    async def _await_operator_approval(
+        self,
+        caller_agent: AgentModel,
+        tool_name: str,
+        arguments: dict[str, Any],
+        reason: str,
+    ) -> None:
+        self._raise_if_halted()
+        async with self._lock:
+            async with self.db.session() as session:
+                repo = AgentdRepository(session)
+                existing_approved = await repo.find_reusable_approval(
+                    task_id=self.task.id,
+                    agent_id=caller_agent.id,
+                    tool_name=tool_name,
+                )
+                if existing_approved is not None:
+                    return
+
+                approval = await repo.create_approval_request(
+                    task_id=self.task.id,
+                    run_id=self.task.run_id,
+                    agent_id=caller_agent.id,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    reason=reason,
+                )
+                wait_ev = asyncio.Event()
+                self._approval_waiters[approval.id] = wait_ev
+
+        try:
+            # Double-check DB in case approval arrived right as waiter was registered
+            async with self.db.session() as session:
+                latest_approvals = await AgentdRepository(session).list_approvals_for_task(
+                    self.task.id
+                )
+                for appr in latest_approvals:
+                    if appr.id == approval.id and appr.status == ApprovalStatus.APPROVED.value:
+                        wait_ev.set()
+
+            await asyncio.wait_for(
+                wait_ev.wait(),
+                timeout=self.settings.approval_timeout_seconds,
+            )
+            self._raise_if_halted()
+        except TimeoutError as exc:
+            raise AgentTimeoutError(
+                f"Timed out waiting {self.settings.approval_timeout_seconds}s for operator approval."
+            ) from exc
+        finally:
+            self._approval_waiters.pop(approval.id, None)
+
     async def execute_tool_call(
         self,
         caller_agent: AgentModel,
         call: ToolCallRequest,
     ) -> ToolCallResult:
+        self._raise_if_halted()
         start = time.perf_counter()
         if call.name == "spawn_agent":
             result = await self._handle_spawn_agent(caller_agent, call)
@@ -274,6 +366,10 @@ class TaskTreeCoordinator:
             result = await self._handle_wait_for(caller_agent, call)
         elif call.name == "write_workspace_file":
             result = await self._handle_write_workspace_file(caller_agent, call)
+        elif call.name == "run_shell":
+            result = await self._handle_run_shell(caller_agent, call)
+        elif call.name == "browser_test_login":
+            result = await self._handle_browser_test_login(caller_agent, call)
         else:
             result = ToolCallResult(
                 tool_call_id=call.id,
@@ -300,6 +396,107 @@ class TaskTreeCoordinator:
                 auto_commit=True,
             )
         return result
+
+    async def _handle_run_shell(
+        self,
+        caller_agent: AgentModel,
+        call: ToolCallRequest,
+    ) -> ToolCallResult:
+        try:
+            args = RunShellArgs.model_validate(call.arguments)
+        except ValidationError as exc:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={"error": f"Invalid arguments: {exc}"},
+            )
+
+        await self._await_operator_approval(
+            caller_agent=caller_agent,
+            tool_name=call.name,
+            arguments=args.model_dump(),
+            reason=f"Sandboxed Docker shell command requires approval: {args.command[:120]}",
+        )
+
+        ws_root = (
+            Path(caller_agent.workspace_path).resolve()
+            if caller_agent.workspace_path
+            else self.create_isolated_workspace(caller_agent.id)
+        )
+        try:
+            sbx_res = await self.sandbox_runner.run_shell(
+                task_id=self.task.id,
+                workspace_dir=ws_root,
+                command=args.command,
+            )
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=(sbx_res.exit_code == 0 and not sbx_res.timed_out),
+                output=sbx_res.model_dump(),
+            )
+        except Exception as exc:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={"error": f"Docker sandbox execution error: {exc}"},
+            )
+
+    async def _handle_browser_test_login(
+        self,
+        caller_agent: AgentModel,
+        call: ToolCallRequest,
+    ) -> ToolCallResult:
+        try:
+            args = BrowserTestLoginArgs.model_validate(call.arguments)
+        except ValidationError as exc:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={"error": f"Invalid arguments: {exc}"},
+            )
+
+        await self._await_operator_approval(
+            caller_agent=caller_agent,
+            tool_name=call.name,
+            arguments=args.model_dump(),
+            reason=(
+                f"Opening Cốc Cốc browser on host screen to test '{args.html_path}' "
+                f"(email={args.email}) requires operator approval."
+            ),
+        )
+
+        ws_root = (
+            Path(caller_agent.workspace_path).resolve()
+            if caller_agent.workspace_path
+            else self.create_isolated_workspace(caller_agent.id)
+        )
+        task_ws_root = (self.settings.data_dir / "workspaces" / self.task.id).resolve()
+        try:
+            b_res = await self.browser_tester.test_login_page(
+                task_id=self.task.id,
+                caller_workspace=ws_root,
+                task_workspaces_root=task_ws_root,
+                html_path=args.html_path,
+                email=args.email,
+                password=args.password,
+            )
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=b_res.ok,
+                output=b_res.model_dump(),
+            )
+        except Exception as exc:
+            return ToolCallResult(
+                tool_call_id=call.id,
+                tool_name=call.name,
+                ok=False,
+                output={"error": f"Browser login test error: {exc}"},
+            )
 
     async def _handle_spawn_agent(
         self,
@@ -338,8 +535,7 @@ class TaskTreeCoordinator:
             )
 
         async with self._lock:
-            if self.abort_error is not None:
-                raise self.abort_error
+            self._raise_if_halted()
 
             child_depth = caller_agent.depth + 1
             if child_depth > self.settings.max_depth:
@@ -462,16 +658,13 @@ class TaskTreeCoordinator:
             try:
                 res = await handle
             except asyncio.CancelledError:
-                if self.abort_error is not None:
-                    raise self.abort_error
+                self._raise_if_halted()
                 raise
-            except BudgetExceededError:
-                if self.abort_error is not None:
-                    raise self.abort_error
+            except (BudgetExceededError, TaskKilledError):
+                self._raise_if_halted()
                 raise
 
-            if self.abort_error is not None:
-                raise self.abort_error
+            self._raise_if_halted()
             structured_results[target_id] = res
 
         out = WaitForOutput(results=structured_results)
@@ -570,7 +763,8 @@ class TaskTreeCoordinator:
         reason: str = "Task execution concluded",
         preserve_for_resume: bool = False,
     ) -> None:
-        """Cancels and awaits remaining coroutines; preserves active DB rows if daemon is restarting."""
+        await self.sandbox_runner.kill_all_for_task(self.task.id)
+        await self.browser_tester.abort_task_browsers(self.task.id)
         current = asyncio.current_task()
         pending = [
             t for t in self._agent_tasks.values() if t is not current and not t.done()

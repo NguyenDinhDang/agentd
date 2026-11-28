@@ -84,6 +84,36 @@ AGENT_TOOLS_OPENAI_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_shell",
+            "description": "Execute a shell command inside a network-isolated Docker sandbox (requires approval).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "browser_test_login",
+            "description": "Open Cốc Cốc browser on host screen (requires approval) to test a workspace HTML login page.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "html_path": {"type": "string"},
+                    "email": {"type": "string"},
+                    "password": {"type": "string"},
+                },
+                "required": ["html_path", "email", "password"],
+            },
+        },
+    },
 ]
 
 AGY_TURN_JSON_SCHEMA: dict[str, Any] = {
@@ -101,11 +131,17 @@ AGY_TURN_JSON_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "name": {
                         "type": "string",
-                        "enum": ["spawn_agent", "wait_for", "write_workspace_file"],
+                        "enum": [
+                            "spawn_agent",
+                            "wait_for",
+                            "write_workspace_file",
+                            "run_shell",
+                            "browser_test_login",
+                        ],
                     },
                     "role": {
                         "type": "string",
-                        "description": "For spawn_agent: role name from [researcher, coder, reviewer].",
+                        "description": "For spawn_agent: role name from [researcher, coder, tester, reviewer].",
                     },
                     "goal": {
                         "type": "string",
@@ -123,6 +159,22 @@ AGY_TURN_JSON_SCHEMA: dict[str, Any] = {
                     "content": {
                         "type": "string",
                         "description": "For write_workspace_file: full file content.",
+                    },
+                    "command": {
+                        "type": "string",
+                        "description": "For run_shell: shell command inside sandbox.",
+                    },
+                    "html_path": {
+                        "type": "string",
+                        "description": "For browser_test_login: path or filename of login.html.",
+                    },
+                    "email": {
+                        "type": "string",
+                        "description": "For browser_test_login: email/username to type.",
+                    },
+                    "password": {
+                        "type": "string",
+                        "description": "For browser_test_login: password to type.",
                     },
                 },
                 "required": ["name"],
@@ -395,13 +447,18 @@ class AntigravityCLIClient:
         depth: int,
         tools_enabled: bool,
     ) -> str:
+        leaf_tools = (
+            '1. write_workspace_file: {"name": "write_workspace_file", "filename": "login.html", "content": "<!DOCTYPE html>..."}\n'
+            '2. browser_test_login: {"name": "browser_test_login", "html_path": "login.html", "email": "admin@example.com", "password": "Secret123!"}\n'
+            '3. run_shell: {"name": "run_shell", "command": "ls -la"}\n'
+        )
         allowed_tools = (
             '1. spawn_agent: {"name": "spawn_agent", "role": "coder", "goal": "..."}\n'
-            "   (Allowed roles: researcher, coder, reviewer)\n"
+            "   (Allowed roles: researcher, coder, tester, reviewer)\n"
             '2. wait_for: {"name": "wait_for", "agent_ids": ["<spawned_agent_uuid>"]}\n'
-            '3. write_workspace_file: {"name": "write_workspace_file", "filename": "login.html", "content": "<!DOCTYPE html>..."}\n'
+            + leaf_tools.replace("1. ", "3. ").replace("2. ", "4. ").replace("3. run_shell", "5. run_shell")
             if tools_enabled
-            else '1. write_workspace_file: {"name": "write_workspace_file", "filename": "login.html", "content": "<!DOCTYPE html>..."}\n'
+            else leaf_tools
         )
 
         lines: list[str] = [
@@ -474,6 +531,14 @@ class AntigravityCLIClient:
                 args = {
                     "filename": str(item.get("filename") or ""),
                     "content": str(item.get("content") or ""),
+                }
+            elif tname == "run_shell":
+                args = {"command": str(item.get("command") or "")}
+            elif tname == "browser_test_login":
+                args = {
+                    "html_path": str(item.get("html_path") or "login.html"),
+                    "email": str(item.get("email") or "admin@example.com"),
+                    "password": str(item.get("password") or "Secret123!"),
                 }
             parsed_calls.append(
                 ToolCallRequest(
