@@ -314,19 +314,19 @@ def render_watch_footer(
             return (
                 f"Tok:{used_tok}/{budget_tok}({pct}%) | "
                 f"Agt:{active_cnt}/{state.max_total_agents} | "
-                f"{conn} | [a]Appr [k]Kill [f]Flt [q]Quit"
+                f"{conn} | [i]Ask [a]Appr [k]Kill [q]Quit"
             )
         conn_col = {"ONLINE": "green", "RECONNECTING": "yellow", "OFFLINE": "red"}.get(conn, "cyan")
         return Content.assemble(
             f"Tok:{used_tok:,}/{budget_tok:,}({pct}%) | Agt:{active_cnt}/{state.max_total_agents} | ",
             (conn, conn_col),
             " | ",
+            ("[i]", "bold"),
+            "Ask ",
             ("[a]", "bold"),
             "Appr ",
             ("[k]", "bold"),
             "Kill ",
-            ("[f]", "bold"),
-            "Flt ",
             ("[q]", "bold"),
             "Quit",
         )
@@ -335,7 +335,7 @@ def render_watch_footer(
         return (
             f"Tokens: {used_tok:,}/{budget_tok:,} ({pct}%) | "
             f"Active Agents: {active_cnt}/{state.max_total_agents} (spawned={total_cnt}) | "
-            f"Daemon: {conn} | [a]Approve [k]Kill [f]Filter [q]Quit"
+            f"Daemon: {conn} | [i]Prompt [a]Approve [k]Kill [f]Filter [q]Quit"
         )
 
     conn_col = {"ONLINE": "bold green", "RECONNECTING": "bold yellow", "OFFLINE": "bold red"}.get(
@@ -350,6 +350,8 @@ def render_watch_footer(
         " ",
         (conn, conn_col),
         "  |  ",
+        ("[i]", "bold"),
+        " Prompt  ",
         ("[a]", "bold cyan"),
         " Approve  ",
         ("[k]", "bold red"),

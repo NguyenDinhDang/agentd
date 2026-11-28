@@ -276,9 +276,27 @@ class ControllableFakeStreamClient(DaemonWatchStreamClient):
         self.queue: asyncio.Queue[WatchFrame | None] = asyncio.Queue()
         self.approve_calls: list[str] = []
         self.kill_calls: list[str] = []
+        self.submit_calls: list[str] = []
 
     async def push(self, frame: WatchFrame) -> None:
         await self.queue.put(frame)
+
+    async def submit_task(self, goal: str, token_budget: int | None = None) -> TaskResponse:
+        self.submit_calls.append(goal)
+        new_id = f"newtask{len(self.submit_calls):01d}-0000-0000-0000-000000000000"
+        self.task_id = new_id
+        new_task = self.initial_snapshot.task.model_copy(
+            update={
+                "id": new_id,
+                "goal": goal,
+                "status": TaskStatus.QUEUED,
+                "total_tokens": 0,
+                "result_summary": None,
+                "error_message": None,
+            }
+        )
+        self.initial_snapshot = self.initial_snapshot.model_copy(update={"task": new_task})
+        return new_task
 
     async def approve_task(self, target_task_id: str) -> TaskResponse:
         self.approve_calls.append(target_task_id)

@@ -63,6 +63,16 @@ class WatchState:
         idx = self.agent_order.index(agent_id)
         return AGENT_PALETTE[idx % len(AGENT_PALETTE)]
 
+    def reset_for_new_task(self, task: TaskResponse) -> None:
+        self.roots = []
+        self.agents_by_id = {}
+        self.agent_order = []
+        self.events = []
+        self.last_event_id = 0
+        self.selected_agent_filter = None
+        self._has_seen_spawn = False
+        self._set_task(task)
+
     def apply_snapshot(self, snapshot: WatchSnapshotResponse) -> None:
         self.max_total_agents = snapshot.max_total_agents
         self.max_depth = snapshot.max_depth

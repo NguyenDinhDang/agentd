@@ -45,7 +45,7 @@ class DaemonWatchStreamClient:
             transport=self._transport,
         )
 
-    async def resolve_target_task_id(self) -> str:
+    async def resolve_target_task_id(self) -> str | None:
         if self.task_id:
             return self.task_id
         async with self._make_client(timeout=5.0) as client:
@@ -53,10 +53,21 @@ class DaemonWatchStreamClient:
             resp.raise_for_status()
             items = resp.json()
             if not items:
-                raise RuntimeError("No tasks found on daemon. Submit a task first with `agents submit`.")
+                return None
             resolved = str(items[0]["id"])
             self.task_id = resolved
             return resolved
+
+    async def submit_task(self, goal: str, token_budget: int | None = None) -> TaskResponse:
+        payload: dict[str, Any] = {"goal": goal}
+        if token_budget is not None:
+            payload["token_budget"] = token_budget
+        async with self._make_client(timeout=10.0) as client:
+            resp = await client.post("/tasks", json=payload)
+            resp.raise_for_status()
+            created = TaskResponse.model_validate(resp.json())
+            self.task_id = created.id
+            return created
 
     async def approve_task(self, target_task_id: str) -> TaskResponse:
         async with self._make_client(timeout=10.0) as client:
@@ -86,6 +97,13 @@ class DaemonWatchStreamClient:
         while not stop_event.is_set() and attempts < self.max_reconnect_attempts:
             try:
                 target_id = await self.resolve_target_task_id()
+                if target_id is None:
+                    yield WatchFrame(kind="connection", payload="ONLINE")
+                    try:
+                        await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                    except TimeoutError:
+                        pass
+                    continue
                 async with self._make_client(timeout=10.0) as client:
                     if not hydrated_once:
                         snap_resp = await client.get(f"/tasks/{target_id}/watch-snapshot")

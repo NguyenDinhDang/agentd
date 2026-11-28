@@ -280,3 +280,32 @@ async def test_daemon_sse_and_watch_snapshot_gapless_e2e(test_settings: Settings
             seen_ids = [e.id for e in tui_app.watch_state.events]
             # Strictly contiguous monotonic event IDs with zero gaps and zero duplicates!
             assert seen_ids == list(range(seen_ids[0], seen_ids[-1] + 1))
+
+
+async def test_tui_inline_prompt_submits_task_without_leaving_watch() -> None:
+    """Typing a prompt in #prompt-input submits via daemon API and switches watch stream to new task."""
+    gen = FakeEventGenerator()
+    snap = gen.make_initial_snapshot()
+    client = ControllableFakeStreamClient(snap)
+    app = AgentWatchApp(stream_client=client, ascii_only=False)
+
+    async with app.run_test(size=(120, 36)) as pilot:
+        await pilot.pause(0.15)
+        await pilot.press("i")
+        await pilot.pause(0.05)
+
+        # Typing 'a' and 'k' inside the focused prompt input must NOT trigger approve/kill modals!
+        for ch in "Make a dark login":
+            await pilot.press(ch)
+        await pilot.pause(0.05)
+        assert client.approve_calls == []
+        assert client.kill_calls == []
+
+        await pilot.press("enter")
+        await pilot.pause(0.25)
+
+        assert client.submit_calls == ["Make a dark login"]
+        assert app.watch_state.task is not None
+        assert app.watch_state.task.id.startswith("newtask1")
+        header_text = str(app.query_one("#stage-header").render())
+        assert "newtask1" in header_text
