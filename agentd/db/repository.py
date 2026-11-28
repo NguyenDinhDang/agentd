@@ -1,0 +1,301 @@
+"""Async repository methods for tasks, agents, and structured events."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agentd.db.models import AgentModel, EventModel, TaskModel, utc_now
+from agentd.schemas.agent import AgentResult, AgentStatus
+from agentd.schemas.event import EventType
+from agentd.schemas.task import TaskStatus
+
+
+class AmbiguousTaskPrefixError(ValueError):
+    """Raised when a short task ID prefix matches more than one task."""
+
+
+class AgentdRepository:
+    """Encapsulates async persistence operations within a unit-of-work session."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def create_task(self, goal: str, token_budget: int) -> TaskModel:
+        now = utc_now()
+        task_id = str(uuid.uuid4())
+        run_id = str(uuid.uuid4())
+        task = TaskModel(
+            id=task_id,
+            run_id=run_id,
+            goal=goal,
+            status=TaskStatus.QUEUED.value,
+            token_budget=token_budget,
+            total_tokens=0,
+            created_at=now,
+            updated_at=now,
+        )
+        self.session.add(task)
+        await self.session.flush()
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=EventType.TASK_STATUS,
+            payload={"status": TaskStatus.QUEUED.value, "token_budget": token_budget},
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task
+
+    async def resolve_task(self, task_id_or_prefix: str) -> TaskModel | None:
+        exact = await self.session.get(TaskModel, task_id_or_prefix)
+        if exact is not None:
+            return exact
+
+        stmt = (
+            select(TaskModel)
+            .where(TaskModel.id.startswith(task_id_or_prefix))
+            .limit(2)
+        )
+        matches = list((await self.session.scalars(stmt)).all())
+        if len(matches) > 1:
+            raise AmbiguousTaskPrefixError(
+                f"Task prefix '{task_id_or_prefix}' is ambiguous; provide more characters."
+            )
+        return matches[0] if matches else None
+
+    async def list_tasks(self, limit: int = 50) -> list[TaskModel]:
+        stmt = select(TaskModel).order_by(TaskModel.created_at.desc()).limit(limit)
+        return list((await self.session.scalars(stmt)).all())
+
+    async def claim_next_queued_task(self) -> TaskModel | None:
+        stmt = (
+            select(TaskModel)
+            .where(TaskModel.status == TaskStatus.QUEUED.value)
+            .order_by(TaskModel.created_at.asc())
+            .limit(1)
+        )
+        task = (await self.session.scalars(stmt)).first()
+        if task is None:
+            return None
+
+        now = utc_now()
+        task.status = TaskStatus.RUNNING.value
+        task.started_at = now
+        task.updated_at = now
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=EventType.TASK_STATUS,
+            payload={"status": TaskStatus.RUNNING.value},
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task
+
+    async def complete_task(self, task_id: str, summary: str, total_tokens: int) -> TaskModel:
+        task = await self.session.get(TaskModel, task_id)
+        if task is None:
+            raise ValueError(f"Task '{task_id}' not found")
+        now = utc_now()
+        task.status = TaskStatus.COMPLETED.value
+        task.result_summary = summary
+        task.total_tokens = total_tokens
+        task.completed_at = now
+        task.updated_at = now
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=EventType.TASK_STATUS,
+            payload={
+                "status": TaskStatus.COMPLETED.value,
+                "total_tokens": total_tokens,
+                "summary": summary,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task
+
+    async def fail_task(
+        self,
+        task_id: str,
+        error_message: str,
+        total_tokens: int,
+        event_type: EventType = EventType.ERROR,
+    ) -> TaskModel:
+        task = await self.session.get(TaskModel, task_id)
+        if task is None:
+            raise ValueError(f"Task '{task_id}' not found")
+        now = utc_now()
+        task.status = TaskStatus.FAILED.value
+        task.error_message = error_message
+        task.total_tokens = total_tokens
+        task.completed_at = now
+        task.updated_at = now
+        await self.record_event(
+            task_id=task.id,
+            run_id=task.run_id,
+            event_type=event_type,
+            payload={
+                "status": TaskStatus.FAILED.value,
+                "error": error_message,
+                "total_tokens": total_tokens,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(task)
+        return task
+
+    async def create_agent(
+        self,
+        task_id: str,
+        run_id: str,
+        role: str,
+        parent_id: str | None = None,
+        depth: int = 0,
+        workspace_path: str | None = None,
+    ) -> AgentModel:
+        agent = AgentModel(
+            id=str(uuid.uuid4()),
+            task_id=task_id,
+            run_id=run_id,
+            role=role,
+            parent_id=parent_id,
+            depth=depth,
+            status=AgentStatus.ACTIVE.value,
+            tokens_used=0,
+            steps_taken=0,
+            workspace_path=workspace_path,
+            created_at=utc_now(),
+        )
+        self.session.add(agent)
+        await self.session.flush()
+        await self.record_event(
+            task_id=task_id,
+            run_id=run_id,
+            agent_id=agent.id,
+            event_type=EventType.AGENT_STATUS,
+            payload={
+                "status": AgentStatus.ACTIVE.value,
+                "role": role,
+                "depth": depth,
+                "parent_id": parent_id,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(agent)
+        return agent
+
+    async def record_step_usage(
+        self,
+        task_id: str,
+        agent_id: str,
+        tokens_delta: int,
+        step_number: int,
+    ) -> tuple[int, int]:
+        """Updates agent & task token counters and returns (task_total_tokens, agent_tokens)."""
+        task = await self.session.get(TaskModel, task_id)
+        agent = await self.session.get(AgentModel, agent_id)
+        if task is None or agent is None:
+            raise ValueError("Task or Agent not found when recording step usage")
+
+        agent.tokens_used += tokens_delta
+        agent.steps_taken = step_number
+        task.total_tokens += tokens_delta
+        task.updated_at = utc_now()
+        await self.session.commit()
+        return task.total_tokens, agent.tokens_used
+
+    async def finish_agent(
+        self,
+        agent_id: str,
+        status: AgentStatus,
+        result: AgentResult,
+    ) -> AgentModel:
+        agent = await self.session.get(AgentModel, agent_id)
+        if agent is None:
+            raise ValueError(f"Agent '{agent_id}' not found")
+
+        agent.status = status.value
+        agent.result_json = result.model_dump()
+        agent.finished_at = utc_now()
+        await self.record_event(
+            task_id=agent.task_id,
+            run_id=agent.run_id,
+            agent_id=agent.id,
+            event_type=EventType.AGENT_STATUS,
+            payload={
+                "status": status.value,
+                "role": agent.role,
+                "tokens_used": agent.tokens_used,
+                "steps_taken": agent.steps_taken,
+                "summary": result.summary,
+            },
+        )
+        await self.session.commit()
+        await self.session.refresh(agent)
+        return agent
+
+    async def list_agents_for_task(self, task_id: str) -> list[AgentModel]:
+        stmt = (
+            select(AgentModel)
+            .where(AgentModel.task_id == task_id)
+            .order_by(AgentModel.created_at.asc())
+        )
+        return list((await self.session.scalars(stmt)).all())
+
+    async def record_event(
+        self,
+        task_id: str,
+        run_id: str,
+        event_type: EventType,
+        payload: dict[str, Any],
+        agent_id: str | None = None,
+        auto_commit: bool = False,
+    ) -> EventModel:
+        ev = EventModel(
+            task_id=task_id,
+            run_id=run_id,
+            agent_id=agent_id,
+            event_type=event_type.value,
+            payload=payload,
+            created_at=utc_now(),
+        )
+        self.session.add(ev)
+        await self.session.flush()
+        if auto_commit:
+            await self.session.commit()
+            await self.session.refresh(ev)
+        return ev
+
+    async def list_events(
+        self,
+        task_id: str,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[EventModel]:
+        stmt = (
+            select(EventModel)
+            .where(EventModel.task_id == task_id, EventModel.id > after_id)
+            .order_by(EventModel.id.asc())
+            .limit(limit)
+        )
+        return list((await self.session.scalars(stmt)).all())
+
+    async def list_events_by_run(
+        self,
+        run_id: str,
+        after_id: int = 0,
+        limit: int = 500,
+    ) -> list[EventModel]:
+        stmt = (
+            select(EventModel)
+            .where(EventModel.run_id == run_id, EventModel.id > after_id)
+            .order_by(EventModel.id.asc())
+            .limit(limit)
+        )
+        return list((await self.session.scalars(stmt)).all())
