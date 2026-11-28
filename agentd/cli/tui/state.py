@@ -30,6 +30,13 @@ AGENT_PALETTE = [
 ]
 
 
+def ensure_utc(dt: datetime) -> datetime:
+    """Normalizes naive UTC datetimes returned by SQLite into timezone-aware UTC."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 class WatchState:
     """Holds redacted, deduplicated UI state assembled strictly from snapshot + SSE stream."""
 
@@ -286,16 +293,16 @@ class WatchState:
         starts: list[datetime] = []
         ends: list[datetime] = []
         if self.task is not None:
-            starts.append(self.task.started_at or self.task.created_at)
+            starts.append(ensure_utc(self.task.started_at or self.task.created_at))
             if self.task.completed_at:
-                ends.append(self.task.completed_at)
+                ends.append(ensure_utc(self.task.completed_at))
         for ag in self.agents_by_id.values():
             if ag.created_at:
-                starts.append(ag.created_at)
+                starts.append(ensure_utc(ag.created_at))
             if ag.finished_at:
-                ends.append(ag.finished_at)
+                ends.append(ensure_utc(ag.finished_at))
         if self.events:
-            ends.append(self.events[-1].created_at)
+            ends.append(ensure_utc(self.events[-1].created_at))
 
         t0 = min(starts) if starts else now
         is_done = self.task is not None and self.task.status in (

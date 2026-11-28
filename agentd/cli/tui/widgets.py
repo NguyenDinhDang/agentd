@@ -12,7 +12,7 @@ from textual.content import Content
 from textual.screen import ModalScreen
 from textual.widgets import Button, Static
 
-from agentd.cli.tui.state import WatchState
+from agentd.cli.tui.state import WatchState, ensure_utc
 from agentd.schemas.agent import AgentStatus, AgentTreeNode
 from agentd.schemas.watch import TaskStage
 
@@ -226,8 +226,12 @@ def render_swimlanes(
         node = state.agents_by_id.get(aid)
         if node is None:
             continue
-        start_dt = node.created_at or t0
-        end_dt = node.finished_at or (t1 if state.compute_stage() == TaskStage.DONE else now)
+        start_dt = ensure_utc(node.created_at) if node.created_at else t0
+        end_dt = (
+            ensure_utc(node.finished_at)
+            if node.finished_at
+            else (t1 if state.compute_stage() == TaskStage.DONE else now)
+        )
         s_ratio = max(0.0, min(1.0, (start_dt - t0).total_seconds() / span))
         e_ratio = max(s_ratio, min(1.0, (end_dt - t0).total_seconds() / span))
 

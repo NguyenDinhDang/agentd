@@ -27,7 +27,8 @@ class FakeEventGenerator:
         self.run_id = run_id
         self.goal = goal
         self.token_budget = token_budget
-        self._base_ts = datetime(2026, 11, 29, 0, 0, 0, tzinfo=timezone.utc)
+        # Intentionally use naive UTC datetimes (matching SQLite driver output) to guard against tzinfo mismatches
+        self._base_ts = datetime(2026, 11, 28, 17, 0, 0)
         self._elapsed_sec = 0.0
         self._next_event_id = 0
         self.total_tokens = 0
