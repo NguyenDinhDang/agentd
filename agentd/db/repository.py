@@ -226,18 +226,22 @@ class AgentdRepository:
         depth: int = 0,
         workspace_path: str | None = None,
         agent_id: str | None = None,
+        model: str = "",
+        max_steps: int = 8,
     ) -> AgentModel:
         agent = AgentModel(
             id=agent_id or str(uuid.uuid4()),
             task_id=task_id,
             run_id=run_id,
             role=role,
+            model=model,
             goal=goal,
             parent_id=parent_id,
             depth=depth,
             status=AgentStatus.ACTIVE.value,
             tokens_used=0,
             steps_taken=0,
+            max_steps=max_steps,
             workspace_path=workspace_path,
             created_at=utc_now(),
         )
@@ -251,6 +255,8 @@ class AgentdRepository:
             payload={
                 "status": AgentStatus.ACTIVE.value,
                 "role": role,
+                "model": model,
+                "max_steps": max_steps,
                 "depth": depth,
                 "parent_id": parent_id,
                 "goal": goal[:200],
@@ -312,6 +318,7 @@ class AgentdRepository:
         agent_id: str,
         tokens_delta: int,
         step_number: int,
+        model_name: str | None = None,
     ) -> tuple[int, int]:
         """Updates agent & task token counters and returns (task_total_tokens, agent_tokens)."""
         task = await self.session.get(TaskModel, task_id)
@@ -321,6 +328,8 @@ class AgentdRepository:
 
         agent.tokens_used += tokens_delta
         agent.steps_taken = step_number
+        if model_name:
+            agent.model = model_name
         task.total_tokens += tokens_delta
         task.updated_at = utc_now()
         await self.session.commit()

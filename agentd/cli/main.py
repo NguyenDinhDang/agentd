@@ -382,5 +382,39 @@ def kill_cmd(
     )
 
 
+@app.command("watch")
+def watch_cmd(
+    task_id: str | None = typer.Argument(
+        None,
+        help="Optional task UUID or short prefix (defaults to most recent task).",
+    ),
+    ascii_mode: bool = typer.Option(
+        False,
+        "--ascii",
+        help="Use 7-bit ASCII characters and disable ANSI colors.",
+    ),
+    no_color: bool = typer.Option(
+        False,
+        "--no-color",
+        help="Disable ANSI/Rich colors for monochrome terminals.",
+    ),
+) -> None:
+    """Open the real-time read-only Textual dashboard for a running task."""
+    from agentd.cli.tui.app import AgentWatchApp
+    from agentd.cli.tui.stream_client import DaemonWatchStreamClient
+
+    settings = get_settings()
+    stream_client = DaemonWatchStreamClient(
+        base_url=settings.base_api_url,
+        task_id=task_id,
+    )
+    explicit_ascii = True if (ascii_mode or no_color) else None
+    tui_app = AgentWatchApp(
+        stream_client=stream_client,
+        ascii_only=explicit_ascii,
+    )
+    tui_app.run()
+
+
 if __name__ == "__main__":
     app()

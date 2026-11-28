@@ -114,12 +114,14 @@ class AgentResponse(BaseModel):
     task_id: str
     run_id: str
     role: str
+    model: str = ""
     goal: str = ""
     parent_id: str | None = None
     depth: int
     status: AgentStatus
     tokens_used: int
     steps_taken: int
+    max_steps: int = 8
     workspace_path: str | None = None
     result_json: dict[str, Any] | None = None
     created_at: datetime
@@ -131,14 +133,18 @@ class AgentTreeNode(BaseModel):
 
     id: str
     role: str
+    model: str = ""
     goal: str = ""
     depth: int
     status: AgentStatus
     tokens_used: int
     steps_taken: int
+    max_steps: int = 8
     workspace_path: str | None = None
     summary: str | None = None
     artifacts: list[str] = Field(default_factory=list)
+    created_at: datetime | None = None
+    finished_at: datetime | None = None
     children: list[AgentTreeNode] = Field(default_factory=list)
 
 

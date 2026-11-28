@@ -52,6 +52,7 @@ class AgentModel(Base):
     )
     run_id: Mapped[str] = mapped_column(String(36), index=True, nullable=False)
     role: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(96), default="", nullable=False)
     goal: Mapped[str] = mapped_column(Text, default="", nullable=False)
     parent_id: Mapped[str | None] = mapped_column(
         String(36),
@@ -63,6 +64,7 @@ class AgentModel(Base):
     status: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
     tokens_used: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     steps_taken: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_steps: Mapped[int] = mapped_column(Integer, default=8, nullable=False)
     workspace_path: Mapped[str | None] = mapped_column(Text, nullable=True)
     messages_json: Mapped[list[dict[str, Any]] | None] = mapped_column(JSON, nullable=True)
     result_json: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

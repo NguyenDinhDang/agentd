@@ -135,6 +135,8 @@ class TaskTreeCoordinator:
             if not existing_agents:
                 agent_id = str(uuid.uuid4())
                 ws = self.create_isolated_workspace(agent_id)
+                role_spec = self.roles_registry.get(role)
+                eff_max_steps = min(role_spec.max_steps, self.settings.default_agent_max_steps, 20)
                 async with self.db.session() as session:
                     repo = AgentdRepository(session)
                     agent = await repo.create_agent(
@@ -146,6 +148,8 @@ class TaskTreeCoordinator:
                         parent_id=None,
                         depth=0,
                         workspace_path=str(ws),
+                        model=self.settings.llm_model,
+                        max_steps=eff_max_steps,
                     )
                 self._parent_map[agent.id] = None
                 return agent
@@ -264,6 +268,7 @@ class TaskTreeCoordinator:
                     agent_id=agent_id,
                     tokens_delta=llm_resp.total_tokens,
                     step_number=step,
+                    model_name=llm_resp.model,
                 )
                 await repo.record_event(
                     task_id=self.task.id,
@@ -586,6 +591,7 @@ class TaskTreeCoordinator:
 
                 child_id = str(uuid.uuid4())
                 ws = self.create_isolated_workspace(child_id)
+                eff_max_steps = min(role_spec.max_steps, self.settings.default_agent_max_steps, 20)
                 child_agent = await repo.create_agent(
                     agent_id=child_id,
                     task_id=self.task.id,
@@ -595,6 +601,8 @@ class TaskTreeCoordinator:
                     parent_id=caller_agent.id,
                     depth=child_depth,
                     workspace_path=str(ws),
+                    model=self.settings.llm_model,
+                    max_steps=eff_max_steps,
                 )
 
             self._parent_map[child_agent.id] = caller_agent.id

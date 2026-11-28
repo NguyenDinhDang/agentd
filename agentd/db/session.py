@@ -62,6 +62,14 @@ class DatabaseManager:
                     await conn.exec_driver_sql(
                         "ALTER TABLE agents ADD COLUMN messages_json JSON;"
                     )
+                if "model" not in agent_cols:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE agents ADD COLUMN model VARCHAR(96) NOT NULL DEFAULT '';"
+                    )
+                if "max_steps" not in agent_cols:
+                    await conn.exec_driver_sql(
+                        "ALTER TABLE agents ADD COLUMN max_steps INTEGER NOT NULL DEFAULT 8;"
+                    )
 
     @asynccontextmanager
     async def session(self) -> AsyncIterator[AsyncSession]:
