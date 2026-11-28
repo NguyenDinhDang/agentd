@@ -79,6 +79,10 @@ async def test_tui_50_agents_spawn_swimlanes_reviewer_and_task_done() -> None:
         assert "COMPLETED" in header_text
         assert "DONE" in header_text
 
+        tree_done_text = str(app.query_one("#agent-tree-body", Static).render())
+        assert "OUTPUT:" in tree_done_text
+        assert "Payment gateway verified by 50 agents." in tree_done_text
+
         rev_text = str(app.query_one("#reviewer-body", Static).render())
         assert "Audit PASSED" in rev_text
         assert "1,400" in rev_text

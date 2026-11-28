@@ -132,6 +132,45 @@ def render_agent_tree(
     for r_idx, root in enumerate(state.roots):
         _visit(root, "", r_idx == len(state.roots) - 1, True)
 
+    # Show final task output & generated artifact file paths clearly in both wide & 80-col layouts
+    if state.task is not None:
+        all_artifacts: list[str] = []
+        for ag in state.agents_by_id.values():
+            for art in ag.artifacts:
+                if art not in all_artifacts:
+                    all_artifacts.append(art)
+
+        if state.task.result_summary:
+            summary_txt = state.task.result_summary.strip()
+            if ascii_only:
+                ascii_lines.append("")
+                ascii_lines.append("--- OUTPUT ---")
+                ascii_lines.append(summary_txt)
+            else:
+                rich_lines.append(Content(""))
+                rich_lines.append(Content.styled("OUTPUT:", "bold green"))
+                rich_lines.append(Content(summary_txt))
+        elif state.task.error_message:
+            err_txt = state.task.error_message.strip()
+            if ascii_only:
+                ascii_lines.append("")
+                ascii_lines.append("--- ERROR ---")
+                ascii_lines.append(err_txt)
+            else:
+                rich_lines.append(Content(""))
+                rich_lines.append(Content.styled("ERROR:", "bold red"))
+                rich_lines.append(Content.styled(err_txt, "red"))
+
+        if all_artifacts:
+            if ascii_only:
+                ascii_lines.append("ARTIFACTS:")
+                for art in all_artifacts:
+                    ascii_lines.append(f"  - {art}")
+            else:
+                rich_lines.append(Content.styled("ARTIFACTS:", "bold cyan"))
+                for art in all_artifacts:
+                    rich_lines.append(Content(f"  • {art}"))
+
     if ascii_only:
         return "\n".join(ascii_lines)
     return Content("\n").join(rich_lines)
